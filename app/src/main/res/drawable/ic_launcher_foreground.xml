@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Dark ink backdrop -->
+    <path
+        android:fillColor="#0E131F"
+        android:pathData="M24,0 L84,0 Q108,0 108,24 L108,84 Q108,108 84,108 L24,108 Q0,108 0,84 L0,24 Q0,0 24,0 Z" />
+    <!-- Manga speech bubble -->
+    <path
+        android:fillColor="#F4F7FB"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:pathData="M30,28 L78,28 Q86,28 86,36 L86,62 Q86,70 78,70 L56,70 L42,84 L46,70 L30,70 Q22,70 22,62 L22,36 Q22,28 30,28 Z" />
+    <!-- Vertical CJK bar left (transformed) -->
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M35,38 h5 v22 h-5 z" />
+    <!-- Arrow transform -->
+    <path
+        android:fillColor="#0EA5E9"
+        android:pathData="M46,47 h10 v-4 l7,6 l-7,6 v-4 h-10 z" />
+    <!-- Horizontal Arabic/Latin lines right -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M66,40 h12 v4 h-12 z M66,48 h12 v4 h-12 z M68,56 h10 v4 h-10 z" />
+    <!-- Accent sparkle dot -->
+    <path
+        android:fillColor="#818CF8"
+        android:pathData="M78,20 a4,4 0 1,0 0,8 a4,4 0 1,0 0,-8 z" />
+</vector>
