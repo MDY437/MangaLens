@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DataObject
@@ -50,8 +51,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mangalens.offline.core.model.BackgroundType
 import com.mangalens.offline.core.model.BubbleLayer
+import com.mangalens.offline.core.model.EmotionTone
 import com.mangalens.offline.core.model.TargetLanguage
+import com.mangalens.offline.core.style.ColorMath
+import com.mangalens.offline.core.style.EmotionStyleAnalyzer
 import com.mangalens.offline.data.AppSettings
 import com.mangalens.offline.ui.components.SplitCompareSlider
 import com.mangalens.offline.ui.state.EditorState
@@ -182,7 +187,11 @@ fun EditorScreen(
                     selected = editor.selectedLayerId == layer.id,
                     onClick = { onSelectLayer(layer.id) },
                     label = {
-                        val badge = if (layer.isSfx) "SFX" else "#${idx + 1}"
+                        val badge = when {
+                            layer.isSfx -> "SFX"
+                            layer.isFreeText -> "FREE"
+                            else -> "#${idx + 1}"
+                        }
                         Text(
                             text = "$badge • ${layer.finalText.take(14)}",
                             fontSize = 12.sp,
@@ -209,6 +218,7 @@ fun EditorScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -217,14 +227,15 @@ fun EditorScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (isAr) "تعديل الطبقة دون إعادة الترجمة" else "Edit Layer (No Re-Translation)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MangaColors.TextPrimary
                         )
+                        val toneLabel = if (isAr) selectedLayer.style.emotionTone.displayAr else selectedLayer.style.emotionTone.displayEn
                         Text(
-                            text = "${selectedLayer.detectedSourceLang.code.uppercase()} • ${selectedLayer.style.backgroundType.name} • Contrast ${"%.1f".format(selectedLayer.style.contrastRatio)}:1",
+                            text = "${selectedLayer.detectedSourceLang.code.uppercase()} • ${selectedLayer.style.backgroundType.name} • $toneLabel • ${"%.1f".format(selectedLayer.style.contrastRatio)}:1",
                             fontSize = 11.sp,
                             color = MangaColors.CyanPrimary
                         )
@@ -311,6 +322,100 @@ fun EditorScreen(
                                 }
                         )
                     }
+                }
+
+                // Emotion tone selector (updates typeface, scale, stroke, and bubble border instantly)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (isAr) "طابع المشاعر وتنسيق الخط:" else "Emotion Tone & Font Style:",
+                        color = MangaColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        EmotionTone.entries.forEach { tone ->
+                            FilterChip(
+                                selected = selectedLayer.style.emotionTone == tone,
+                                onClick = {
+                                    onUpdateLayer(selectedLayer.id) { layer ->
+                                        val profile = EmotionStyleAnalyzer.profileFor(tone, layer.isFreeText)
+                                        val updatedPalette = if (layer.style.isSyntheticBubble) {
+                                            EmotionStyleAnalyzer.sampleAdaptiveBubbleColors(
+                                                ringColors = listOf(layer.style.backgroundColorArgb),
+                                                preferredInkColorArgb = layer.style.textColorArgb,
+                                                tone = tone
+                                            )
+                                        } else null
+                                        layer.copy(
+                                            emotionTone = tone,
+                                            style = layer.style.copy(
+                                                emotionTone = tone,
+                                                fontStylePreset = profile.preset,
+                                                fontScaleMultiplier = profile.fontScaleMultiplier,
+                                                letterSpacingEm = profile.letterSpacingEm,
+                                                hasShadow = profile.preferDropShadow || layer.style.backgroundType == BackgroundType.RAW_ART_SFX,
+                                                bubbleFillColorArgb = updatedPalette?.fillArgb ?: layer.style.bubbleFillColorArgb,
+                                                bubbleBorderColorArgb = updatedPalette?.borderArgb ?: layer.style.bubbleBorderColorArgb,
+                                                contrastRatio = updatedPalette?.contrastRatio ?: layer.style.contrastRatio
+                                            )
+                                        )
+                                    }
+                                },
+                                label = { Text(if (isAr) tone.displayAr else tone.displayEn, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+
+                // Adaptive semi-transparent bubble switch (especially for free vertical text)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isAr) "فقاعة تكيفية شبه شفافة (Color Sample)" else "Adaptive Translucent Bubble",
+                        color = MangaColors.TextPrimary,
+                        fontSize = 13.sp
+                    )
+                    Switch(
+                        checked = selectedLayer.style.isSyntheticBubble,
+                        onCheckedChange = { enabled ->
+                            onUpdateLayer(selectedLayer.id) { layer ->
+                                if (enabled) {
+                                    val palette = EmotionStyleAnalyzer.sampleAdaptiveBubbleColors(
+                                        ringColors = listOf(layer.style.backgroundColorArgb),
+                                        preferredInkColorArgb = layer.style.textColorArgb,
+                                        tone = layer.style.emotionTone
+                                    )
+                                    layer.copy(
+                                        style = layer.style.copy(
+                                            isSyntheticBubble = true,
+                                            bubbleFillColorArgb = palette.fillArgb,
+                                            bubbleBorderColorArgb = palette.borderArgb,
+                                            textColorArgb = palette.recommendedTextColorArgb,
+                                            strokeColorArgb = palette.recommendedStrokeColorArgb,
+                                            contrastRatio = palette.contrastRatio
+                                        )
+                                    )
+                                } else {
+                                    val contrast = ColorMath.contrastRatio(layer.style.textColorArgb, layer.style.backgroundColorArgb)
+                                    layer.copy(
+                                        style = layer.style.copy(
+                                            isSyntheticBubble = false,
+                                            bubbleFillColorArgb = null,
+                                            bubbleBorderColorArgb = null,
+                                            contrastRatio = contrast
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    )
                 }
 
                 // Outline/Stroke switch

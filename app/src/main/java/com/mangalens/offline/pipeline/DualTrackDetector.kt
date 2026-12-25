@@ -50,7 +50,7 @@ object DualTrackDetector {
         // Real computer-vision Track A: detect bright enclosed speech bubbles via flood-fill
         val bubbles = detectBrightSpeechBubbles(buf)
 
-        return bubbles.mapIndexed { idx, bubbleRect ->
+        val enclosedLayers = bubbles.mapIndexed { idx, bubbleRect ->
             val polygon = approximateRoundedPolygon(bubbleRect)
             val textBoxes = detectGlyphColumnsInside(buf, bubbleRect, "b${idx + 1}")
             val textBounds = if (textBoxes.isNotEmpty()) {
@@ -77,6 +77,19 @@ object DualTrackDetector {
                 targetLanguage = targetLanguage
             )
         }
+
+        // Track C: Detect free / transparent-background vertical text outside closed bubbles
+        val freeTextLayers = detectFreeVerticalTextRegions(
+            buf = buf,
+            existingBubbles = bubbles,
+            targetLanguage = targetLanguage,
+            startIndex = enclosedLayers.size
+        )
+
+        return (enclosedLayers + freeTextLayers).sortedWith(
+            compareBy<BubbleLayer> { (it.bubbleRect.top / 160f).toInt() }
+                .thenByDescending { it.bubbleRect.right }
+        )
     }
 
     /**
@@ -255,6 +268,175 @@ object DualTrackDetector {
             }
         }
         return if (total > 0) ink.toFloat() / total else 0f
+    }
+
+    /**
+     * Track C: Detects free-floating / transparent-background vertical text columns outside
+     * enclosed speech bubbles, groups adjacent columns R -> L into cohesive blocks, and
+     * builds rounded synthetic bubble bounds suitable for horizontal RTL/LTR translation.
+     */
+    private fun detectFreeVerticalTextRegions(
+        buf: PixelBuffer,
+        existingBubbles: List<RectF2>,
+        targetLanguage: TargetLanguage,
+        startIndex: Int
+    ): List<BubbleLayer> {
+        val w = buf.width
+        val h = buf.height
+        val cell = max(6, min(w, h) / 72)
+        val gw = w / cell
+        val gh = h / cell
+        if (gw < 4 || gh < 4) return emptyList()
+
+        // Flag cells that carry strong local contrast / glyph edge energy and lie outside existing bubbles
+        val isTextCandidate = BooleanArray(gw * gh)
+        for (gy in 1 until gh - 1) {
+            val py0 = gy * cell
+            val py1 = min(h, py0 + cell)
+            for (gx in 1 until gw - 1) {
+                val px0 = gx * cell
+                val px1 = min(w, px0 + cell)
+                val cx = (px0 + px1) * 0.5f
+                val cy = (py0 + py1) * 0.5f
+                if (existingBubbles.any { it.contains(cx, cy) }) continue
+
+                var minLum = 255f
+                var maxLum = 0f
+                var transitions = 0
+                var prevLum = ColorMath.grayBrightness(buf.get(px0, py0))
+                val step = max(1, cell / 4)
+                for (y in py0 until py1 step step) {
+                    for (x in px0 until px1 step step) {
+                        val lum = ColorMath.grayBrightness(buf.get(x, y))
+                        if (lum < minLum) minLum = lum
+                        if (lum > maxLum) maxLum = lum
+                        if (kotlin.math.abs(lum - prevLum) > 75f) transitions++
+                        prevLum = lum
+                    }
+                }
+                // High local dynamic range + multiple ink/background stroke transitions indicate text glyphs
+                if ((maxLum - minLum) >= 130f && transitions >= 2) {
+                    isTextCandidate[gy * gw + gx] = true
+                }
+            }
+        }
+
+        // Group vertically elongated connected components (with 1-cell horizontal tolerance to merge R->L columns)
+        val visited = BooleanArray(gw * gh)
+        val queue = ArrayDeque<Int>()
+        val rawColumns = mutableListOf<TextBox>()
+
+        for (gy in 1 until gh - 1) {
+            for (gx in 1 until gw - 1) {
+                val startIdx = gy * gw + gx
+                if (visited[startIdx] || !isTextCandidate[startIdx]) continue
+
+                var minX = gx; var maxX = gx
+                var minY = gy; var maxY = gy
+                var cells = 0
+                queue.clear()
+                queue.add(startIdx)
+                visited[startIdx] = true
+
+                while (queue.isNotEmpty()) {
+                    val curr = queue.removeFirst()
+                    val cx = curr % gw
+                    val cy = curr / gw
+                    cells++
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cy < minY) minY = cy
+                    if (cy > maxY) maxY = cy
+
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            if (dx == 0 && dy == 0) continue
+                            val nx = cx + dx
+                            val ny = cy + dy
+                            if (nx in 1 until gw - 1 && ny in 1 until gh - 1) {
+                                val nb = ny * gw + nx
+                                if (!visited[nb] && isTextCandidate[nb]) {
+                                    visited[nb] = true
+                                    queue.add(nb)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val boxW = maxX - minX + 1
+                val boxH = maxY - minY + 1
+                val aspect = boxH.toFloat() / boxW.coerceAtLeast(1)
+                val rectAreaRatio = (cells.toFloat() / (gw * gh).coerceAtLeast(1))
+                // Look specifically for vertical text columns (taller than wide, compact, non-huge panel borders)
+                if (cells >= 4 && boxH >= 4 && aspect >= 1.5f && rectAreaRatio in 0.002f..0.06f) {
+                    val rect = RectF2(
+                        left = (minX * cell).toFloat(),
+                        top = (minY * cell).toFloat(),
+                        right = ((maxX + 1) * cell).toFloat().coerceAtMost(w.toFloat()),
+                        bottom = ((maxY + 1) * cell).toFloat().coerceAtMost(h.toFloat())
+                    )
+                    rawColumns.add(
+                        TextBox(
+                            id = "free_col_${rawColumns.size + 1}",
+                            rect = rect,
+                            isVertical = true,
+                            columnIndex = rawColumns.size
+                        )
+                    )
+                }
+            }
+        }
+
+        if (rawColumns.isEmpty()) return emptyList()
+
+        // Cluster nearby vertical columns horizontally so a multi-column free sentence becomes ONE coherent bubble
+        val sortedByXDesc = rawColumns.sortedByDescending { it.rect.centerX }
+        val clusters = mutableListOf<MutableList<TextBox>>()
+        for (col in sortedByXDesc) {
+            val match = clusters.firstOrNull { cluster ->
+                val minL = cluster.minOf { it.rect.left }
+                val maxR = cluster.maxOf { it.rect.right }
+                val minT = cluster.minOf { it.rect.top }
+                val maxB = cluster.maxOf { it.rect.bottom }
+                val xGap = max(col.rect.left - maxR, minL - col.rect.right)
+                val verticalOverlap = min(maxB, col.rect.bottom) - max(minT, col.rect.top)
+                val avgColW = cluster.map { it.rect.width }.average().toFloat()
+                xGap <= avgColW * 1.8f && verticalOverlap > min(col.rect.height, maxB - minT) * 0.35f
+            }
+            if (match != null) match.add(col) else clusters.add(mutableListOf(col))
+        }
+
+        val pageBounds = RectF2(0f, 0f, w.toFloat(), h.toFloat())
+        return clusters.mapIndexed { idx, clusterCols ->
+            val orderedCols = VerticalColumnGrouper.orderColumns(
+                clusterCols,
+                TextOrientation.VERTICAL_CJK,
+                SourceLanguage.JAPANESE
+            )
+            val textRect = RectF2(
+                left = orderedCols.minOf { it.rect.left },
+                top = orderedCols.minOf { it.rect.top },
+                right = orderedCols.maxOf { it.rect.right },
+                bottom = orderedCols.maxOf { it.rect.bottom }
+            )
+            // Expand slightly horizontally so the coherent horizontal RTL/LTR translation breathes comfortably
+            val horizPad = max(24f, textRect.width * 0.38f)
+            val vertPad = max(18f, textRect.height * 0.14f)
+            val syntheticBubbleRect = textRect.expand(horizPad, vertPad, pageBounds)
+
+            BubbleLayer(
+                id = "free_bubble_${startIndex + idx + 1}",
+                bubbleRect = syntheticBubbleRect,
+                textBoundsRect = textRect,
+                polygon = approximateRoundedPolygon(syntheticBubbleRect),
+                columns = orderedCols,
+                orientation = TextOrientation.VERTICAL_CJK,
+                detectedSourceLang = SourceLanguage.JAPANESE,
+                targetLanguage = targetLanguage,
+                isFreeText = true
+            )
+        }
     }
 
     /**

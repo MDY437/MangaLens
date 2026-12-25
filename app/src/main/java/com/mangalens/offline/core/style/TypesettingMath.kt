@@ -131,8 +131,8 @@ object TypesettingMath {
         val primary = binarySearchFit(text, initialSafe, minFontSize, maxFontSize, lineHeightMultiplier, measureWidth)
         if (primary.fitsWithoutOverflow) return primary
 
-        // Smart Bubble Expand ONLY inside verified solid bubble bounds (never over artwork!)
-        if (allowSmartExpand && backgroundType == BackgroundType.SOLID_BUBBLE) {
+        // Smart Bubble Expand inside verified solid bubble bounds or synthesized free-text bubbles
+        if (allowSmartExpand && (backgroundType == BackgroundType.SOLID_BUBBLE || backgroundType == BackgroundType.FREE_TRANSPARENT)) {
             val bubbleSafe = bubbleRect.inset(
                 bubbleRect.width * 0.06f,
                 bubbleRect.height * 0.06f

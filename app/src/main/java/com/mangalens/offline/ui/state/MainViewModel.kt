@@ -21,6 +21,7 @@ import com.mangalens.offline.core.qa.QaEvaluator
 import com.mangalens.offline.data.AppSettings
 import com.mangalens.offline.data.ExportFormat
 import com.mangalens.offline.data.MemorySnapshot
+import com.mangalens.offline.core.model.DownloadProgress
 import com.mangalens.offline.pipeline.DemoMangaGenerator
 import com.mangalens.offline.pipeline.ModelSlot
 import com.mangalens.offline.pipeline.ModelSlotStatus
@@ -101,6 +102,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val modelStatuses: StateFlow<List<ModelSlotStatus>> = modelManager.statuses
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val modelDownloads: StateFlow<Map<ModelSlot, DownloadProgress>> = modelManager.downloadProgress
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -508,6 +512,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ONNX Model operations
+    fun downloadModel(slot: ModelSlot) {
+        val isAr = settings.value.uiArabic
+        modelManager.startDownload(slot) { result ->
+            result.onSuccess { status ->
+                postToast(
+                    if (isAr) "تم تنزيل وتثبيت ${slot.titleEn} والتحقق من SHA-256 (${"%.1f".format(status.fileSizeMb)} MB)"
+                    else "Downloaded & verified ${slot.titleEn} (${"%.1f".format(status.fileSizeMb)} MB)"
+                )
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    postToast(
+                        if (isAr) "فشل تحميل النموذج: ${err.localizedMessage}"
+                        else "Download failed: ${err.localizedMessage}"
+                    )
+                }
+            }
+            refreshDashboard()
+        }
+    }
+
+    fun cancelModelDownload(slot: ModelSlot) {
+        modelManager.cancelDownload(slot)
+        postToast(
+            if (settings.value.uiArabic) "تم إلغاء تحميل ${slot.titleEn}"
+            else "Cancelled ${slot.titleEn} download"
+        )
+    }
+
     fun importModel(slot: ModelSlot, uri: Uri) {
         viewModelScope.launch {
             val res = modelManager.importModel(slot, uri)

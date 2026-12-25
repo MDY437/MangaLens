@@ -30,7 +30,28 @@ enum class TextOrientation {
 enum class BackgroundType {
     SOLID_BUBBLE,
     GRADIENT,
-    RAW_ART_SFX
+    RAW_ART_SFX,
+    FREE_TRANSPARENT
+}
+
+@Serializable
+enum class EmotionTone(val displayAr: String, val displayEn: String) {
+    NEUTRAL("محايد", "Neutral"),
+    ANGER("غضب", "Anger"),
+    SHOUTING("صراخ", "Shouting"),
+    WHISPER("همس", "Whisper"),
+    EXCITED("حماس", "Excited"),
+    SAD("حزن", "Sad"),
+    NARRATION("سرد", "Narration")
+}
+
+@Serializable
+enum class FontStylePreset {
+    NORMAL,
+    BOLD_SHOUT,
+    HEAVY_ANGER,
+    LIGHT_WHISPER,
+    ITALIC_THOUGHT
 }
 
 @Serializable
@@ -115,7 +136,14 @@ data class ExtractedStyle(
     val shadowOffsetX: Float = 2f,
     val shadowOffsetY: Float = 2f,
     val backgroundType: BackgroundType = BackgroundType.SOLID_BUBBLE,
-    val contrastRatio: Float = 18f
+    val contrastRatio: Float = 18f,
+    val emotionTone: EmotionTone = EmotionTone.NEUTRAL,
+    val fontStylePreset: FontStylePreset = FontStylePreset.NORMAL,
+    val isSyntheticBubble: Boolean = false,
+    val bubbleFillColorArgb: Int? = null,
+    val bubbleBorderColorArgb: Int? = null,
+    val letterSpacingEm: Float = 0f,
+    val fontScaleMultiplier: Float = 1.0f
 )
 
 @Serializable
@@ -142,7 +170,9 @@ data class BubbleLayer(
     val emojis: List<EmojiLayer> = emptyList(),
     val hidden: Boolean = false,
     val userEdited: Boolean = false,
-    val isSfx: Boolean = false
+    val isSfx: Boolean = false,
+    val isFreeText: Boolean = false,
+    val emotionTone: EmotionTone = EmotionTone.NEUTRAL
 )
 
 @Serializable

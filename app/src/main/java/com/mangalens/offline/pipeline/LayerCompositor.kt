@@ -10,16 +10,21 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
 import android.text.TextPaint
+import android.graphics.DashPathEffect
 import com.mangalens.offline.core.model.BubbleLayer
+import com.mangalens.offline.core.model.EmotionTone
+import com.mangalens.offline.core.model.FontStylePreset
 import com.mangalens.offline.core.model.TargetLanguage
+import com.mangalens.offline.core.style.EmotionStyleAnalyzer
 import com.mangalens.offline.core.style.TypesettingMath
 import kotlin.math.roundToInt
 
 /**
- * Stage 6: Adaptive Horizontal RTL/LTR Typesetting & 4-Layer Compositor:
+ * Stage 6: Adaptive Horizontal RTL/LTR Typesetting & 5-Layer Compositor:
  * - Layer 1: Inpainted Base Bitmap
+ * - Layer 1.5: Synthetic Semi-Transparent / Color-Sampled Speech Bubble (for free vertical text)
  * - Layer 2: Stroke / Outline & Drop Shadow Layer
- * - Layer 3: Arabic RTL / English LTR Shaped Text Layer (via Android StaticLayout)
+ * - Layer 3: Arabic RTL / English LTR Shaped Text Layer with Emotion Typography
  * - Layer 4: Independent Emoji & Manga Graphic Symbol Layer (♥, !?, 💢, ♪)
  *
  * Strictly clips text rendering inside the speech bubble polygon so overflow outside
@@ -45,12 +50,36 @@ object LayerCompositor {
 
             val displayText = layer.finalText.ifBlank { layer.translatedText }
             val isRtl = layer.targetLanguage == TargetLanguage.ARABIC
+            val emotionProfile = EmotionStyleAnalyzer.profileFor(
+                tone = layer.style.emotionTone,
+                isFreeText = layer.isFreeText
+            )
+
+            // Resolve typeface preserving emotional tone (bold/heavy shout/anger, soft whisper/thought)
+            val resolvedTypeface = when (layer.style.fontStylePreset) {
+                FontStylePreset.HEAVY_ANGER,
+                FontStylePreset.BOLD_SHOUT -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                FontStylePreset.LIGHT_WHISPER -> Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+                FontStylePreset.ITALIC_THOUGHT -> Typeface.create(Typeface.SANS_SERIF, Typeface.ITALIC)
+                FontStylePreset.NORMAL -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
 
             val measurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = resolvedTypeface
+                if (layer.style.letterSpacingEm != 0f) {
+                    letterSpacing = layer.style.letterSpacingEm
+                }
             }
 
             // Compute optimal font size using binary search if not manually overridden
+            val effectiveMaxFont = (layer.maxFontSizeSp * layer.style.fontScaleMultiplier)
+                .coerceIn(layer.minFontSizeSp + 2f, 54f)
+            val effectiveMinFont = if (layer.style.emotionTone == EmotionTone.WHISPER) {
+                (layer.minFontSizeSp * 0.9f).coerceAtLeast(9.5f)
+            } else {
+                layer.minFontSizeSp
+            }
+
             val fit = if (layer.userEdited) {
                 val safe = if (allowSmartExpand && layer.expandedInsideBubble) {
                     layer.bubbleRect.inset(layer.bubbleRect.width * 0.06f, layer.bubbleRect.height * 0.06f)
@@ -78,14 +107,14 @@ object LayerCompositor {
             } else {
                 TypesettingMath.fitText(
                     text = displayText,
-                    textBoundsRect = layer.textBoundsRect,
+                    textBoundsRect = if (layer.style.isSyntheticBubble) layer.bubbleRect else layer.textBoundsRect,
                     bubbleRect = layer.bubbleRect,
                     backgroundType = layer.style.backgroundType,
                     allowSmartExpand = allowSmartExpand,
-                    minFontSize = layer.minFontSizeSp,
-                    maxFontSize = layer.maxFontSizeSp,
-                    lineHeightMultiplier = 1.28f,
-                    paddingRatio = 0.06f
+                    minFontSize = effectiveMinFont,
+                    maxFontSize = effectiveMaxFont,
+                    lineHeightMultiplier = if (layer.style.emotionTone == EmotionTone.WHISPER) 1.34f else 1.26f,
+                    paddingRatio = if (layer.style.isSyntheticBubble) 0.10f else 0.06f
                 ) { s, size ->
                     measurePaint.textSize = size
                     measurePaint.measureText(s)
@@ -96,13 +125,31 @@ object LayerCompositor {
                 fontSizeSp = fit.fontSizeSp,
                 wrappedLines = fit.lines,
                 expandedInsideBubble = fit.expandedInsideBubble,
-                overflowRatio = fit.overflowRatio
+                overflowRatio = fit.overflowRatio,
+                emotionTone = layer.style.emotionTone
             )
             updatedLayers.add(updated)
 
+            // Layer 1.5: Draw elegant synthetic semi-transparent / color-sampled speech bubble
+            // for free/transparent vertical text without an original speech bubble.
+            if (layer.style.isSyntheticBubble && layer.style.bubbleFillColorArgb != null) {
+                drawSyntheticBubble(canvas, layer, emotionProfile.borderWidthPx, emotionProfile.dashedBorder, emotionProfile.emphaticBorder)
+            }
+
             // Clip strictly inside the bubble boundary so text never paints over artwork
             canvas.save()
-            if (layer.polygon.size >= 3 && !layer.isSfx) {
+            if (layer.style.isSyntheticBubble) {
+                val corner = (minOf(layer.bubbleRect.width, layer.bubbleRect.height) * 0.24f).coerceIn(14f, 36f)
+                val clipPath = Path().apply {
+                    addRoundRect(
+                        RectF(layer.bubbleRect.left, layer.bubbleRect.top, layer.bubbleRect.right, layer.bubbleRect.bottom),
+                        corner,
+                        corner,
+                        Path.Direction.CW
+                    )
+                }
+                canvas.clipPath(clipPath)
+            } else if (layer.polygon.size >= 3 && !layer.isSfx) {
                 val clipPath = Path().apply {
                     moveTo(layer.polygon.first().x, layer.polygon.first().y)
                     for (pt in layer.polygon.drop(1)) lineTo(pt.x, pt.y)
@@ -122,19 +169,26 @@ object LayerCompositor {
             val textToDraw = fit.lines.joinToString("\n").ifBlank { displayText }
             val layoutWidth = fit.targetRect.width.roundToInt().coerceAtLeast(24)
             val direction = if (isRtl) TextDirectionHeuristics.RTL else TextDirectionHeuristics.LTR
+            val lineSpacingMult = if (layer.style.emotionTone == EmotionTone.WHISPER) 1.22f else 1.15f
 
             // Layer 2: Shadow / Stroke Outline
             val baseTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = resolvedTypeface
                 textSize = fit.fontSizeSp
                 color = layer.style.textColorArgb
+                if (layer.style.letterSpacingEm != 0f) {
+                    letterSpacing = layer.style.letterSpacingEm
+                }
+                if (layer.style.fontStylePreset == FontStylePreset.HEAVY_ANGER) {
+                    isFakeBoldText = true
+                }
             }
 
             val textLayout = StaticLayout.Builder
                 .obtain(textToDraw, 0, textToDraw.length, baseTextPaint, layoutWidth)
                 .setAlignment(Layout.Alignment.ALIGN_CENTER)
                 .setTextDirection(direction)
-                .setLineSpacing(0f, 1.15f)
+                .setLineSpacing(0f, lineSpacingMult)
                 .setIncludePad(false)
                 .build()
 
@@ -150,7 +204,7 @@ object LayerCompositor {
                     .obtain(textToDraw, 0, textToDraw.length, shadowPaint, layoutWidth)
                     .setAlignment(Layout.Alignment.ALIGN_CENTER)
                     .setTextDirection(direction)
-                    .setLineSpacing(0f, 1.15f)
+                    .setLineSpacing(0f, lineSpacingMult)
                     .setIncludePad(false)
                     .build()
                 canvas.save()
@@ -159,7 +213,7 @@ object LayerCompositor {
                 canvas.restore()
             }
 
-            // Crisp stroke outline for legibility on dark/gradient/SFX backgrounds
+            // Crisp stroke outline for legibility on dark/gradient/SFX/emotional text
             val strokeColor = layer.style.strokeColorArgb
             if (strokeColor != null && layer.style.strokeWidthPx > 0.2f) {
                 val strokePaint = TextPaint(baseTextPaint).apply {
@@ -173,7 +227,7 @@ object LayerCompositor {
                     .obtain(textToDraw, 0, textToDraw.length, strokePaint, layoutWidth)
                     .setAlignment(Layout.Alignment.ALIGN_CENTER)
                     .setTextDirection(direction)
-                    .setLineSpacing(0f, 1.15f)
+                    .setLineSpacing(0f, lineSpacingMult)
                     .setIncludePad(false)
                     .build()
                 canvas.save()
@@ -212,6 +266,53 @@ object LayerCompositor {
         }
 
         return out to updatedLayers
+    }
+
+    private fun drawSyntheticBubble(
+        canvas: Canvas,
+        layer: BubbleLayer,
+        borderWidthPx: Float,
+        dashedBorder: Boolean,
+        emphaticBorder: Boolean
+    ) {
+        val fillArgb = layer.style.bubbleFillColorArgb ?: return
+        val rect = RectF(
+            layer.bubbleRect.left,
+            layer.bubbleRect.top,
+            layer.bubbleRect.right,
+            layer.bubbleRect.bottom
+        )
+        val corner = (minOf(rect.width(), rect.height()) * (if (emphaticBorder) 0.14f else 0.24f))
+            .coerceIn(12f, 36f)
+
+        // Subtle outer drop shadow for clean visual separation over artwork
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0x33000000
+        }
+        val shadowRect = RectF(rect.left + 2f, rect.top + 3f, rect.right + 2f, rect.bottom + 3f)
+        canvas.drawRoundRect(shadowRect, corner, corner, shadowPaint)
+
+        // Semi-transparent color-sampled bubble fill
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillArgb
+        }
+        canvas.drawRoundRect(rect, corner, corner, fillPaint)
+
+        // Harmonious border (dashed for whisper, bolder accent for anger/shout)
+        val borderColor = layer.style.bubbleBorderColorArgb
+        if (borderColor != null && borderWidthPx > 0.2f) {
+            val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = borderWidthPx
+                color = borderColor
+                if (dashedBorder) {
+                    pathEffect = DashPathEffect(floatArrayOf(10f, 7f), 0f)
+                }
+            }
+            canvas.drawRoundRect(rect, corner, corner, borderPaint)
+        }
     }
 
     private fun drawDebugOverlay(canvas: Canvas, layer: BubbleLayer) {

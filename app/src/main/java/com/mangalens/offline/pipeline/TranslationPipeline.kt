@@ -169,7 +169,7 @@ class TranslationPipeline(
                 layer = layer,
                 enableAutoStroke = settings.enableAutoStrokeContrast
             )
-            layer.copy(style = style)
+            layer.copy(style = style, emotionTone = style.emotionTone)
         }
         val inpaintBuffer = pre.buffer.cloneBuffer()
         StyleAndInpainter.inpaintAll(inpaintBuffer, styledLayers)

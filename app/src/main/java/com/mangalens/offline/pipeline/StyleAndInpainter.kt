@@ -5,19 +5,18 @@ import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.ExtractedStyle
 import com.mangalens.offline.core.model.RectF2
 import com.mangalens.offline.core.style.ColorMath
+import com.mangalens.offline.core.style.EmotionStyleAnalyzer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Stage 5: Style Extraction & Clean Inpainting:
- * 1. Background classification: SOLID_BUBBLE, GRADIENT, or RAW_ART_SFX.
+ * 1. Background classification: SOLID_BUBBLE, GRADIENT, RAW_ART_SFX, or FREE_TRANSPARENT.
  * 2. Median RGB text color extraction (samples interior glyph pixels away from anti-aliased fringe).
- * 3. Stroke/Outline & drop shadow detection.
- * 4. Dilated-mask (2-4 px) clean inpainting:
- *    - SOLID_BUBBLE: fast dominant-color fill with crisp edge preservation.
- *    - GRADIENT: vertical/horizontal bilinear color interpolation between top/bottom ring samples.
- *    - RAW_ART_SFX: multi-pass neighbor-weighted diffusion inpainting (and pluggable LaMa ONNX slot).
+ * 3. Emotion tone & font formatting analysis (anger, shouting, whispering, excited, sad, neutral).
+ * 4. Adaptive Color-Sampled semi-transparent bubble synthesis for free vertical text without a bubble.
+ * 5. Dilated-mask (2-4 px) clean inpainting.
  */
 object StyleAndInpainter {
 
@@ -28,11 +27,11 @@ object StyleAndInpainter {
         val y0 = r.top.toInt().coerceIn(0, buf.height - 1)
         val y1 = r.bottom.toInt().coerceIn(y0 + 1, buf.height)
 
-        // Sample outer ring around the text box for background analysis
+        // Sample outer ring around the text box for background color analysis
         val ringColors = mutableListOf<Int>()
         val topColors = mutableListOf<Int>()
         val bottomColors = mutableListOf<Int>()
-        val ringPad = 6
+        val ringPad = if (layer.isFreeText) 10 else 6
 
         for (x in max(0, x0 - ringPad) until min(buf.width, x1 + ringPad) step max(1, (x1 - x0) / 20)) {
             val ct = buf.get(x, max(0, y0 - ringPad))
@@ -54,6 +53,7 @@ object StyleAndInpainter {
         val gradientDelta = ColorMath.colorDistance(topBg, bottomBg)
 
         val bgType = when {
+            layer.isFreeText -> BackgroundType.FREE_TRANSPARENT
             layer.isSfx || variance > 3200f -> BackgroundType.RAW_ART_SFX
             gradientDelta > 45 -> BackgroundType.GRADIENT
             else -> BackgroundType.SOLID_BUBBLE
@@ -83,14 +83,64 @@ object StyleAndInpainter {
             ColorMath.bestTextColorFor(bgColor)
         }
 
-        // Ensure text color is readable against background
+        // Detect emotional tone from original + translated text + extracted ink color
+        val emotion = EmotionStyleAnalyzer.detectEmotion(
+            originalText = layer.originalText,
+            translatedText = layer.finalText.ifBlank { layer.translatedText },
+            inkColorArgb = rawTextColor,
+            isSfx = layer.isSfx
+        )
+        val emotionProfile = EmotionStyleAnalyzer.profileFor(emotion, isFreeText = layer.isFreeText)
+
+        // For free/transparent vertical text without a speech bubble, synthesize an elegant
+        // semi-transparent color-sampled bubble harmonious with the surrounding artwork.
+        if (bgType == BackgroundType.FREE_TRANSPARENT) {
+            val palette = EmotionStyleAnalyzer.sampleAdaptiveBubbleColors(
+                ringColors = ringColors,
+                preferredInkColorArgb = rawTextColor,
+                tone = emotion
+            )
+            val strokeColor = if (enableAutoStroke) palette.recommendedStrokeColorArgb else null
+            val strokeWidth = if (strokeColor != null) {
+                (2.6f + emotionProfile.strokeWidthBoostPx).coerceAtLeast(2.2f)
+            } else 0f
+            val hasShadow = emotionProfile.preferDropShadow ||
+                ColorMath.luminance(palette.recommendedTextColorArgb) > 0.55
+
+            return ExtractedStyle(
+                textColorArgb = palette.recommendedTextColorArgb,
+                backgroundColorArgb = palette.sampledBgArgb,
+                gradientEndColorArgb = null,
+                strokeColorArgb = strokeColor,
+                strokeWidthPx = strokeWidth,
+                hasShadow = hasShadow,
+                shadowColorArgb = if (ColorMath.luminance(palette.recommendedTextColorArgb) > 0.45) {
+                    ColorMath.argb(175, 0, 0, 0)
+                } else {
+                    ColorMath.argb(120, 255, 255, 255)
+                },
+                shadowOffsetX = 2.0f,
+                shadowOffsetY = 2.0f,
+                backgroundType = BackgroundType.FREE_TRANSPARENT,
+                contrastRatio = palette.contrastRatio,
+                emotionTone = emotion,
+                fontStylePreset = emotionProfile.preset,
+                isSyntheticBubble = true,
+                bubbleFillColorArgb = palette.fillArgb,
+                bubbleBorderColorArgb = palette.borderArgb,
+                letterSpacingEm = emotionProfile.letterSpacingEm,
+                fontScaleMultiplier = emotionProfile.fontScaleMultiplier
+            )
+        }
+
+        // Ensure text color is readable against background while preserving original hue when possible
         val finalTextColor = if (ColorMath.contrastRatio(rawTextColor, bgColor) >= 4.2f || bgType == BackgroundType.RAW_ART_SFX) {
             rawTextColor
         } else {
             ColorMath.bestTextColorFor(bgColor)
         }
 
-        // Detect existing halo/stroke or apply protective stroke for raw art / SFX
+        // Detect existing halo/stroke or apply protective stroke for raw art / SFX / intense emotions
         val contrast = ColorMath.contrastRatio(finalTextColor, bgColor)
         val strokeColor = if (enableAutoStroke) {
             when {
@@ -102,17 +152,23 @@ object StyleAndInpainter {
                     ColorMath.ensureReadableStroke(finalTextColor, bgColor, 6.0f)
                 }
                 contrast < 4.5f -> ColorMath.ensureReadableStroke(finalTextColor, bgColor, 4.5f)
+                emotionProfile.strokeWidthBoostPx >= 1.5f && bgType != BackgroundType.SOLID_BUBBLE -> {
+                    if (ColorMath.luminance(finalTextColor) > 0.45) ColorMath.rgb(15, 23, 42)
+                    else ColorMath.rgb(255, 255, 255)
+                }
                 else -> null
             }
         } else null
 
         val strokeWidth = when {
             strokeColor == null -> 0f
-            bgType == BackgroundType.RAW_ART_SFX -> 4.5f
-            else -> 2.8f
+            bgType == BackgroundType.RAW_ART_SFX -> 4.2f + emotionProfile.strokeWidthBoostPx * 0.6f
+            else -> 2.8f + emotionProfile.strokeWidthBoostPx * 0.5f
         }
 
-        val hasShadow = bgType == BackgroundType.RAW_ART_SFX || (bgType == BackgroundType.GRADIENT && bgLum < 0.35)
+        val hasShadow = bgType == BackgroundType.RAW_ART_SFX ||
+            (bgType == BackgroundType.GRADIENT && bgLum < 0.35) ||
+            (emotionProfile.preferDropShadow && bgType != BackgroundType.SOLID_BUBBLE)
         val shadowColor = if (ColorMath.luminance(finalTextColor) > 0.45) {
             ColorMath.argb(170, 0, 0, 0)
         } else {
@@ -133,7 +189,14 @@ object StyleAndInpainter {
             contrastRatio = maxOf(
                 contrast,
                 strokeColor?.let { ColorMath.contrastRatio(finalTextColor, it) } ?: contrast
-            )
+            ),
+            emotionTone = emotion,
+            fontStylePreset = emotionProfile.preset,
+            isSyntheticBubble = false,
+            bubbleFillColorArgb = null,
+            bubbleBorderColorArgb = null,
+            letterSpacingEm = emotionProfile.letterSpacingEm,
+            fontScaleMultiplier = emotionProfile.fontScaleMultiplier
         )
     }
 
@@ -159,7 +222,8 @@ object StyleAndInpainter {
                     layer.style.backgroundColorArgb,
                     layer.style.gradientEndColorArgb ?: layer.style.backgroundColorArgb
                 )
-                BackgroundType.RAW_ART_SFX -> inpaintRawArtPatch(target, maskRect, layer.style.textColorArgb)
+                BackgroundType.RAW_ART_SFX,
+                BackgroundType.FREE_TRANSPARENT -> inpaintRawArtPatch(target, maskRect, layer.style.textColorArgb)
             }
         }
     }

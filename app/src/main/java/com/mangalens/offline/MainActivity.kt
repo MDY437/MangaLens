@@ -127,6 +127,7 @@ private fun MangaLensRoot(viewModel: MainViewModel) {
     val settings by viewModel.settings.collectAsState()
     val glossary by viewModel.glossary.collectAsState()
     val modelStatuses by viewModel.modelStatuses.collectAsState()
+    val modelDownloads by viewModel.modelDownloads.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val layoutDir = if (settings.uiArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -283,7 +284,10 @@ private fun MangaLensRoot(viewModel: MainViewModel) {
                         ModelsScreen(
                             uiState = uiState,
                             modelStatuses = modelStatuses,
+                            downloadStates = modelDownloads,
                             settings = settings,
+                            onDownloadModel = viewModel::downloadModel,
+                            onCancelDownload = viewModel::cancelModelDownload,
                             onImportModel = { slot ->
                                 pendingModelSlot = slot
                                 modelPicker.launch(arrayOf("*/*"))
