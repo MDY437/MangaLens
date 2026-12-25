@@ -1,5 +1,6 @@
 package com.mangalens.offline.pipeline
 
+import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.layout.PerBlockLangId
 import com.mangalens.offline.core.layout.VerticalColumnGrouper
 import com.mangalens.offline.core.model.BubbleLayer
@@ -86,14 +87,35 @@ object DualTrackDetector {
             startIndex = enclosedLayers.size
         )
 
-        return (enclosedLayers + freeTextLayers).sortedWith(
+        val combined = (enclosedLayers + freeTextLayers).sortedWith(
+            compareBy<BubbleLayer> { (it.bubbleRect.top / 160f).toInt() }
+                .thenByDescending { it.bubbleRect.right }
+        )
+
+        val pageBounds = RectF2(0f, 0f, buf.width.toFloat(), buf.height.toFloat())
+        val merged = BubbleFilterAndMerger.mergeNearbySubBoxes(
+            layers = combined,
+            pageBounds = pageBounds,
+            polygonBuilder = { approximateRoundedPolygon(it) }
+        )
+
+        return merged.filter { layer ->
+            BubbleFilterAndMerger.isValidBubbleGeometry(
+                rect = layer.bubbleRect,
+                pageWidth = buf.width.toFloat(),
+                pageHeight = buf.height.toFloat(),
+                isFreeText = layer.isFreeText,
+                isSfx = layer.isSfx
+            )
+        }.sortedWith(
             compareBy<BubbleLayer> { (it.bubbleRect.top / 160f).toInt() }
                 .thenByDescending { it.bubbleRect.right }
         )
     }
 
     /**
-     * Track A: Finds enclosed light/white speech bubbles while ignoring the outer page margins.
+     * Track A: Finds enclosed light/white speech bubbles while ignoring the outer page margins,
+     * huge washed-out panels, blurry/transparent backgrounds, and non-text artwork.
      */
     private fun detectBrightSpeechBubbles(buf: PixelBuffer): List<RectF2> {
         val scale = max(1, min(buf.width, buf.height) / 160)
@@ -107,12 +129,12 @@ object DualTrackDetector {
             for (gx in 0 until gw) {
                 val px = (gx * scale).coerceAtMost(buf.width - 1)
                 val lum = ColorMath.grayBrightness(buf.get(px, py))
-                isBright[gy * gw + gx] = lum >= 224f
+                isBright[gy * gw + gx] = lum >= 228f
             }
         }
 
-        val minAreaCells = (gw * gh * 0.012f).toInt().coerceAtLeast(35)
-        val maxAreaCells = (gw * gh * 0.42f).toInt()
+        val minAreaCells = (gw * gh * 0.006f).toInt().coerceAtLeast(30)
+        val maxAreaCells = (gw * gh * 0.18f).toInt()
         val found = mutableListOf<RectF2>()
         val queue = ArrayDeque<Int>()
 
@@ -163,16 +185,30 @@ object DualTrackDetector {
                     val boxH = maxY - minY + 1
                     val fillRatio = count.toFloat() / (boxW * boxH).coerceAtLeast(1)
                     // Speech bubbles are reasonably compact & oval/rectangular
-                    if (fillRatio in 0.45f..0.99f) {
+                    if (fillRatio in 0.48f..0.99f) {
                         val rect = RectF2(
                             left = (minX * scale).toFloat(),
                             top = (minY * scale).toFloat(),
                             right = ((maxX + 1) * scale).toFloat().coerceAtMost(buf.width.toFloat()),
                             bottom = ((maxY + 1) * scale).toFloat().coerceAtMost(buf.height.toFloat())
                         )
-                        // Check if bubble actually contains ink pixels (text inside)
-                        if (inkDensity(buf, rect.inset(rect.width * 0.14f, rect.height * 0.14f)) >= 0.03f) {
-                            found.add(rect)
+                        val validGeo = BubbleFilterAndMerger.isValidBubbleGeometry(
+                            rect = rect,
+                            pageWidth = buf.width.toFloat(),
+                            pageHeight = buf.height.toFloat(),
+                            isFreeText = false,
+                            isSfx = false
+                        )
+                        if (validGeo) {
+                            val inner = rect.inset(rect.width * 0.14f, rect.height * 0.14f)
+                            val density = inkDensity(buf, inner)
+                            // Require text-like stroke density + crisp bubble boundary (rejects blurry bright panels)
+                            if (density in 0.03f..0.48f &&
+                                hasDefinedBubbleBorder(buf, rect) &&
+                                hasTextLikeStrokes(buf, inner)
+                            ) {
+                                found.add(rect)
+                            }
                         }
                     }
                 }
@@ -184,6 +220,82 @@ object DualTrackDetector {
             compareBy<RectF2> { (it.top / 160f).toInt() }
                 .thenByDescending { it.right }
         )
+    }
+
+    /**
+     * Verifies a speech bubble has at least moderate dark/contrast border definition around its
+     * perimeter, rejecting faded/blurry bright backgrounds and transparent gradient washes.
+     */
+    private fun hasDefinedBubbleBorder(buf: PixelBuffer, rect: RectF2): Boolean {
+        val x0 = rect.left.toInt().coerceIn(0, buf.width - 1)
+        val x1 = rect.right.toInt().coerceIn(x0 + 1, buf.width - 1)
+        val y0 = rect.top.toInt().coerceIn(0, buf.height - 1)
+        val y1 = rect.bottom.toInt().coerceIn(y0 + 1, buf.height - 1)
+        val pad = 4
+        var edgeHits = 0
+        var totalSamples = 0
+
+        val stepX = max(1, (x1 - x0) / 14)
+        for (x in x0..x1 step stepX) {
+            val topOut = ColorMath.grayBrightness(buf.get(x, (y0 - pad).coerceAtLeast(0)))
+            val topIn = ColorMath.grayBrightness(buf.get(x, (y0 + pad).coerceAtMost(buf.height - 1)))
+            if (kotlin.math.abs(topIn - topOut) >= 45f || topOut < 190f) edgeHits++
+            totalSamples++
+
+            val botOut = ColorMath.grayBrightness(buf.get(x, (y1 + pad).coerceAtMost(buf.height - 1)))
+            val botIn = ColorMath.grayBrightness(buf.get(x, (y1 - pad).coerceAtLeast(0)))
+            if (kotlin.math.abs(botIn - botOut) >= 45f || botOut < 190f) edgeHits++
+            totalSamples++
+        }
+
+        val stepY = max(1, (y1 - y0) / 14)
+        for (y in y0..y1 step stepY) {
+            val leftOut = ColorMath.grayBrightness(buf.get((x0 - pad).coerceAtLeast(0), y))
+            val leftIn = ColorMath.grayBrightness(buf.get((x0 + pad).coerceAtMost(buf.width - 1), y))
+            if (kotlin.math.abs(leftIn - leftOut) >= 45f || leftOut < 190f) edgeHits++
+            totalSamples++
+
+            val rightOut = ColorMath.grayBrightness(buf.get((x1 + pad).coerceAtMost(buf.width - 1), y))
+            val rightIn = ColorMath.grayBrightness(buf.get((x1 - pad).coerceAtLeast(0), y))
+            if (kotlin.math.abs(rightIn - rightOut) >= 45f || rightOut < 190f) edgeHits++
+            totalSamples++
+        }
+
+        return totalSamples > 0 && (edgeHits.toFloat() / totalSamples) >= 0.28f
+    }
+
+    /**
+     * Checks whether an interior region exhibits crisp alternating light/dark glyph strokes
+     * rather than broad blurry shading or large empty background washes.
+     */
+    private fun hasTextLikeStrokes(buf: PixelBuffer, inner: RectF2): Boolean {
+        val x0 = inner.left.toInt().coerceIn(0, buf.width - 1)
+        val x1 = inner.right.toInt().coerceIn(x0 + 1, buf.width)
+        val y0 = inner.top.toInt().coerceIn(0, buf.height - 1)
+        val y1 = inner.bottom.toInt().coerceIn(y0 + 1, buf.height)
+        val stepX = max(1, (x1 - x0) / 48)
+        val stepY = max(1, (y1 - y0) / 48)
+        var transitions = 0
+        var activeRows = 0
+        var totalRows = 0
+
+        for (y in y0 until y1 step stepY) {
+            totalRows++
+            var rowTrans = 0
+            var prevDark = ColorMath.grayBrightness(buf.get(x0, y)) < 130f
+            for (x in (x0 + stepX) until x1 step stepX) {
+                val dark = ColorMath.grayBrightness(buf.get(x, y)) < 130f
+                if (dark != prevDark) {
+                    rowTrans++
+                    prevDark = dark
+                }
+            }
+            transitions += rowTrans
+            if (rowTrans >= 2) activeRows++
+        }
+
+        val activeRowRatio = if (totalRows > 0) activeRows.toFloat() / totalRows else 0f
+        return transitions >= 12 && activeRowRatio >= 0.14f
     }
 
     /**
@@ -408,7 +520,7 @@ object DualTrackDetector {
         }
 
         val pageBounds = RectF2(0f, 0f, w.toFloat(), h.toFloat())
-        return clusters.mapIndexed { idx, clusterCols ->
+        return clusters.mapIndexedNotNull { idx, clusterCols ->
             val orderedCols = VerticalColumnGrouper.orderColumns(
                 clusterCols,
                 TextOrientation.VERTICAL_CJK,
@@ -420,10 +532,23 @@ object DualTrackDetector {
                 right = orderedCols.maxOf { it.rect.right },
                 bottom = orderedCols.maxOf { it.rect.bottom }
             )
-            // Expand slightly horizontally so the coherent horizontal RTL/LTR translation breathes comfortably
-            val horizPad = max(24f, textRect.width * 0.38f)
-            val vertPad = max(18f, textRect.height * 0.14f)
+            // Expand moderately horizontally so coherent horizontal RTL/LTR translation breathes without swallowing art
+            val horizPad = max(18f, textRect.width * 0.28f).coerceAtMost(w * 0.08f)
+            val vertPad = max(14f, textRect.height * 0.12f).coerceAtMost(h * 0.04f)
             val syntheticBubbleRect = textRect.expand(horizPad, vertPad, pageBounds)
+
+            // Reject free-text regions that are too huge/thin or mostly overlap an existing enclosed bubble
+            val validGeo = BubbleFilterAndMerger.isValidBubbleGeometry(
+                rect = syntheticBubbleRect,
+                pageWidth = w.toFloat(),
+                pageHeight = h.toFloat(),
+                isFreeText = true,
+                isSfx = false
+            )
+            val overlapsBubble = existingBubbles.any { eb ->
+                BubbleFilterAndMerger.intersectionArea(eb, textRect) / textRect.area.coerceAtLeast(1f) >= 0.45f
+            }
+            if (!validGeo || overlapsBubble) return@mapIndexedNotNull null
 
             BubbleLayer(
                 id = "free_bubble_${startIndex + idx + 1}",

@@ -147,6 +147,14 @@ data class ExtractedStyle(
 )
 
 @Serializable
+enum class LayerStatus {
+    OK,
+    FAILED_OCR,
+    FAILED_TRANSLATION,
+    EMPTY
+}
+
+@Serializable
 data class BubbleLayer(
     val id: String,
     val bubbleRect: RectF2,
@@ -172,8 +180,13 @@ data class BubbleLayer(
     val userEdited: Boolean = false,
     val isSfx: Boolean = false,
     val isFreeText: Boolean = false,
-    val emotionTone: EmotionTone = EmotionTone.NEUTRAL
-)
+    val emotionTone: EmotionTone = EmotionTone.NEUTRAL,
+    val status: LayerStatus = LayerStatus.OK,
+    val errorReason: String? = null
+) {
+    val isFailed: Boolean get() = status != LayerStatus.OK
+    val displayText: String get() = finalText.ifBlank { translatedText }.trim()
+}
 
 @Serializable
 data class ProjectLayerJson(

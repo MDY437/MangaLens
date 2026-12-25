@@ -11,8 +11,10 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mangalens.offline.MangaLensApp
+import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.GlossaryEntry
+import com.mangalens.offline.core.model.LayerStatus
 import com.mangalens.offline.core.model.PipelineStage
 import com.mangalens.offline.core.model.ProjectLayerJson
 import com.mangalens.offline.core.model.QaReport
@@ -284,19 +286,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (origFile.exists()) BitmapFactory.decodeFile(origFile.absolutePath) else null
             } ?: return@launch
 
+            val sanitizedLayers = proj.layers.map { BubbleFilterAndMerger.sanitizeLegacyLayer(it) }
+            val cleanProj = if (sanitizedLayers != proj.layers) proj.copy(layers = sanitizedLayers) else proj
+
             val inpaintBuf = com.mangalens.offline.pipeline.PixelBuffer.fromBitmap(origBmp)
-            com.mangalens.offline.pipeline.StyleAndInpainter.inpaintAll(inpaintBuf, proj.layers)
+            com.mangalens.offline.pipeline.StyleAndInpainter.inpaintAll(inpaintBuf, cleanProj.layers)
             val inpaintedBmp = inpaintBuf.toBitmap()
             val (rendered, _) = pipeline.rerenderFromLayers(
                 inpaintedBitmap = inpaintedBmp,
-                layers = proj.layers,
+                layers = cleanProj.layers,
                 allowSmartExpand = settings.value.enableSmartBubbleExpand,
                 showDebugOverlays = _uiState.value.editor.showOverlays
             )
             _uiState.update {
                 it.copy(
                     editor = EditorState(
-                        project = proj,
+                        project = cleanProj,
                         originalBitmap = origBmp,
                         inpaintedBitmap = inpaintedBmp,
                         renderedBitmap = rendered,
@@ -339,12 +344,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun updateLayer(layerId: String, transform: (BubbleLayer) -> BubbleLayer) {
         val current = _uiState.value.editor.project ?: return
-        val newLayers = current.layers.map {
-            if (it.id == layerId) transform(it).copy(userEdited = true) else it
+        var needsReinpaint = false
+        val newLayers = current.layers.map { old ->
+            if (old.id == layerId) {
+                val next = transform(old).copy(userEdited = true)
+                val recovered = if (next.isFailed && next.finalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(next.finalText)) {
+                    needsReinpaint = true
+                    next.copy(status = LayerStatus.OK, hidden = false, errorReason = null)
+                } else {
+                    if (old.hidden != next.hidden) needsReinpaint = true
+                    next
+                }
+                recovered
+            } else old
         }
         val updatedProject = current.copy(layers = newLayers)
         _uiState.update { it.copy(editor = it.editor.copy(project = updatedProject)) }
-        rerenderCurrentEditor(saveToDisk = true)
+        if (needsReinpaint) {
+            reinpaintAndRerenderCurrentEditor(saveToDisk = true)
+        } else {
+            rerenderCurrentEditor(saveToDisk = true)
+        }
+    }
+
+    /**
+     * Retries OCR & translation on a failed layer and re-renders if it succeeds.
+     */
+    fun retryLayer(layerId: String) {
+        val editor = _uiState.value.editor
+        val current = editor.project ?: return
+        val origBmp = editor.originalBitmap ?: return
+        val target = current.layers.firstOrNull { it.id == layerId } ?: return
+        val isAr = settings.value.uiArabic
+
+        viewModelScope.launch {
+            val retried = pipeline.retryLayer(
+                originalBitmap = origBmp,
+                layer = target,
+                settings = settings.value,
+                glossary = glossary.value
+            )
+            val updatedLayers = current.layers.map { if (it.id == layerId) retried else it }
+            val updatedProj = current.copy(layers = updatedLayers)
+            _uiState.update { it.copy(editor = it.editor.copy(project = updatedProj)) }
+            if (retried.isFailed) {
+                postToast(retried.errorReason ?: if (isAr) "فشلت إعادة المحاولة" else "Retry failed")
+            } else {
+                postToast(if (isAr) "تمت إعادة الترجمة بنجاح" else "Layer retried successfully")
+                reinpaintAndRerenderCurrentEditor(saveToDisk = true)
+            }
+        }
+    }
+
+    private fun reinpaintAndRerenderCurrentEditor(saveToDisk: Boolean = false) {
+        val editor = _uiState.value.editor
+        val proj = editor.project ?: return
+        val origBmp = editor.originalBitmap ?: return
+        viewModelScope.launch {
+            val inpaintedBmp = withContext(Dispatchers.Default) {
+                val buf = com.mangalens.offline.pipeline.PixelBuffer.fromBitmap(origBmp)
+                com.mangalens.offline.pipeline.StyleAndInpainter.inpaintAll(buf, proj.layers)
+                buf.toBitmap()
+            }
+            val (rendered, finalLayers) = pipeline.rerenderFromLayers(
+                inpaintedBitmap = inpaintedBmp,
+                layers = proj.layers,
+                allowSmartExpand = settings.value.enableSmartBubbleExpand,
+                showDebugOverlays = editor.showOverlays
+            )
+            val updatedProj = proj.copy(layers = finalLayers)
+            _uiState.update {
+                it.copy(
+                    editor = it.editor.copy(
+                        project = updatedProj,
+                        inpaintedBitmap = inpaintedBmp,
+                        renderedBitmap = rendered
+                    )
+                )
+            }
+            if (saveToDisk) {
+                projectRepo.saveProject(
+                    project = updatedProj,
+                    originalBitmap = null,
+                    renderedBitmap = rendered,
+                    exportFormat = settings.value.exportFormat
+                )
+                refreshDashboard()
+            }
+        }
     }
 
     private fun rerenderCurrentEditor(saveToDisk: Boolean = false) {

@@ -82,7 +82,7 @@ fun SplitCompareSlider(
                     val imgX = (tapOffset.x - fit.left) / (fit.width / originalBitmap.width)
                     val imgY = (tapOffset.y - fit.top) / (fit.height / originalBitmap.height)
                     val hit = layers.firstOrNull { layer ->
-                        layer.bubbleRect.contains(imgX, imgY)
+                        !layer.hidden && !layer.isFailed && layer.bubbleRect.contains(imgX, imgY)
                     }
                     if (hit != null) onLayerTapped(hit)
                 }

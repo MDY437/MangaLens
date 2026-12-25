@@ -11,6 +11,7 @@ import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.graphics.DashPathEffect
+import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.EmotionTone
 import com.mangalens.offline.core.model.FontStylePreset
@@ -40,15 +41,21 @@ object LayerCompositor {
     ): Pair<Bitmap, List<BubbleLayer>> {
         val out = inpaintedBase.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(out)
+        val pageW = out.width.toFloat()
+        val pageH = out.height.toFloat()
         val updatedLayers = mutableListOf<BubbleLayer>()
 
         for (layer in layers) {
-            if (layer.hidden) {
+            // Pre-display gate: never render failed, empty, legacy placeholder, or giant non-text boxes
+            if (!BubbleFilterAndMerger.isDisplayableLayer(layer, pageW, pageH)) {
                 updatedLayers.add(layer)
+                if (showDebugOverlays && layer.isFailed) {
+                    drawFailedDebugOverlay(canvas, layer)
+                }
                 continue
             }
 
-            val displayText = layer.finalText.ifBlank { layer.translatedText }
+            val displayText = layer.displayText
             val isRtl = layer.targetLanguage == TargetLanguage.ARABIC
             val emotionProfile = EmotionStyleAnalyzer.profileFor(
                 tone = layer.style.emotionTone,
@@ -342,6 +349,19 @@ object LayerCompositor {
         canvas.drawRect(
             RectF(layer.textBoundsRect.left, layer.textBoundsRect.top, layer.textBoundsRect.right, layer.textBoundsRect.bottom),
             textPaint
+        )
+    }
+
+    private fun drawFailedDebugOverlay(canvas: Canvas, layer: BubbleLayer) {
+        val failedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = 0xFFF43F5E.toInt()
+            pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+        }
+        canvas.drawRect(
+            RectF(layer.bubbleRect.left, layer.bubbleRect.top, layer.bubbleRect.right, layer.bubbleRect.bottom),
+            failedPaint
         )
     }
 }

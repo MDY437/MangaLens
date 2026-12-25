@@ -1,5 +1,6 @@
 package com.mangalens.offline.pipeline
 
+import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.model.BackgroundType
 import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.ExtractedStyle
@@ -204,8 +205,10 @@ object StyleAndInpainter {
      * Inpaints all text bounds regions on [target] buffer using dilated masks (2-4 px).
      */
     fun inpaintAll(target: PixelBuffer, layers: List<BubbleLayer>) {
+        val pageW = target.width.toFloat()
+        val pageH = target.height.toFloat()
         for (layer in layers) {
-            if (layer.hidden) continue
+            if (!BubbleFilterAndMerger.isDisplayableLayer(layer, pageW, pageH)) continue
             // Dilate text mask slightly (3 px) to erase anti-aliased glyph remnants
             val dilate = 3f
             val maskRect = RectF2(

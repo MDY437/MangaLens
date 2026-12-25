@@ -23,19 +23,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -51,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.model.BackgroundType
 import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.EmotionTone
@@ -71,6 +77,7 @@ fun EditorScreen(
     onSelectLayer: (String?) -> Unit,
     onToggleOverlays: () -> Unit,
     onUpdateLayer: (String, (BubbleLayer) -> BubbleLayer) -> Unit,
+    onRetryLayer: (String) -> Unit,
     onShareImage: () -> Unit,
     onShareJson: () -> Unit,
     onRunDemoPage: () -> Unit
@@ -132,12 +139,21 @@ fun EditorScreen(
                     color = MangaColors.TextPrimary,
                     maxLines = 1
                 )
+                val activeLayers = project.layers.filter {
+                    !it.isFailed && !it.hidden &&
+                        it.displayText.isNotBlank() &&
+                        !BubbleFilterAndMerger.isLegacyPlaceholder(it.displayText)
+                }
+                val failedLayers = project.layers.filter { it.isFailed }
+                val countLabel = if (isAr) {
+                    val failPart = if (failedLayers.isNotEmpty()) " • ${failedLayers.size} فشلت" else ""
+                    "${activeLayers.size} طبقات$failPart • ${project.processingTimeMs}ms • اسحب المقارنة أو اضغط فقاعة للتعديل"
+                } else {
+                    val failPart = if (failedLayers.isNotEmpty()) " • ${failedLayers.size} failed" else ""
+                    "${activeLayers.size} layers$failPart • ${project.processingTimeMs}ms • Drag slider or tap a bubble"
+                }
                 Text(
-                    text = if (isAr) {
-                        "${project.layers.size} طبقات • ${project.processingTimeMs}ms • اسحب المقارنة أو اضغط فقاعة للتعديل"
-                    } else {
-                        "${project.layers.size} layers • ${project.processingTimeMs}ms • Drag slider or tap a bubble"
-                    },
+                    text = countLabel,
                     fontSize = 11.sp,
                     color = MangaColors.TextSecondary
                 )
@@ -175,14 +191,19 @@ fun EditorScreen(
                 .weight(1f)
         )
 
-        // Horizontal quick-select Layer chips
+        // Horizontal quick-select Layer chips (active translations + compact retry chips for failed boxes)
+        val activeChips = project.layers.filter {
+            !it.isFailed && it.displayText.isNotBlank() &&
+                !BubbleFilterAndMerger.isLegacyPlaceholder(it.displayText)
+        }
+        val failedChips = project.layers.filter { it.isFailed }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            project.layers.forEachIndexed { idx, layer ->
+            activeChips.forEachIndexed { idx, layer ->
                 FilterChip(
                     selected = editor.selectedLayerId == layer.id,
                     onClick = { onSelectLayer(layer.id) },
@@ -193,11 +214,49 @@ fun EditorScreen(
                             else -> "#${idx + 1}"
                         }
                         Text(
-                            text = "$badge • ${layer.finalText.take(14)}",
+                            text = "$badge • ${layer.displayText.take(14)}",
                             fontSize = 12.sp,
                             maxLines = 1
                         )
                     }
+                )
+            }
+            failedChips.forEachIndexed { idx, layer ->
+                FilterChip(
+                    selected = editor.selectedLayerId == layer.id,
+                    onClick = { onSelectLayer(layer.id) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MangaColors.RoseError
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        labelColor = MangaColors.RoseError,
+                        selectedContainerColor = MangaColors.RoseError.copy(alpha = 0.2f),
+                        selectedLabelColor = MangaColors.RoseError
+                    ),
+                    label = {
+                        Text(
+                            text = if (isAr) "فشل #${idx + 1} • إعادة" else "Failed #${idx + 1} • Retry",
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    }
+                )
+            }
+            if (activeChips.isEmpty() && failedChips.isEmpty()) {
+                Text(
+                    text = if (isAr) {
+                        "لم يُكتشف نص قابل للعرض في هذه الصفحة (تم إخفاء الصناديق الفارغة أو غير النصية)."
+                    } else {
+                        "No displayable text regions found (empty/non-text boxes were filtered out)."
+                    },
+                    fontSize = 11.sp,
+                    color = MangaColors.TextSecondary,
+                    modifier = Modifier.padding(vertical = 8.dp)
                 )
             }
         }
@@ -251,8 +310,50 @@ fun EditorScreen(
                     }
                 }
 
+                if (selectedLayer.isFailed) {
+                    Surface(
+                        color = MangaColors.RoseError.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MangaColors.RoseError.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = MangaColors.RoseError,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = selectedLayer.errorReason
+                                        ?: if (isAr) "فشل استخراج أو ترجمة النص (مخفي تلقائياً)" else "OCR/translation failed (auto-hidden)",
+                                    fontSize = 12.sp,
+                                    color = MangaColors.RoseError
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onRetryLayer(selectedLayer.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MangaColors.CyanPrimary)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isAr) "إعادة المحاولة" else "Retry OCR & Translation")
+                            }
+                        }
+                    }
+                }
+
                 Text(
-                    text = (if (isAr) "النص الأصلي: " else "Original: ") + selectedLayer.originalText,
+                    text = (if (isAr) "النص الأصلي: " else "Original: ") + selectedLayer.originalText.ifBlank { if (isAr) "(فارغ)" else "(empty)" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MangaColors.TextSecondary
                 )

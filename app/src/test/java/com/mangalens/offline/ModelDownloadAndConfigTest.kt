@@ -38,11 +38,18 @@ class ModelDownloadAndConfigTest {
     }
 
     @Test
-    fun mangaOcrSlotIsFp16AndHasEncoderDecoder() {
+    fun mangaOcrSlotUsesAndroidCompatibleInt8AndBasicOpt() {
         val ocr = ModelSlot.OCR
-        assertEquals("FP16", ocr.optimization.precision)
-        assertTrue(ocr.artifacts.any { it.fileName.contains("encoder") && it.fileName.contains("fp16") })
-        assertTrue(ocr.artifacts.any { it.fileName.contains("decoder") && it.fileName.contains("fp16") })
+        assertEquals("INT8", ocr.optimization.precision)
+        assertEquals("BASIC_OPT", ocr.optimization.optLevel)
+        assertFalse("Arena must stay OFF for decoder loop RAM", ocr.optimization.cpuArenaAllocator)
+        assertTrue(ocr.artifacts.any { it.fileName == "encoder_model.onnx" && it.isPrimaryOnnx })
+        assertTrue(ocr.artifacts.any { it.fileName == "decoder_model.onnx" && it.isPrimaryOnnx })
+        assertTrue(ocr.artifacts.any { it.fileName == "vocab.txt" && !it.isPrimaryOnnx })
+        assertFalse(
+            "Broken fp16 decoder must not be used",
+            ocr.artifacts.any { it.fileName.contains("fp16", ignoreCase = true) || it.downloadUrl.contains("fp16", ignoreCase = true) }
+        )
     }
 
     @Test

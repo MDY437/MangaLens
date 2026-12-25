@@ -248,6 +248,7 @@ private fun MangaLensRoot(viewModel: MainViewModel) {
                             onSelectLayer = viewModel::selectLayer,
                             onToggleOverlays = viewModel::toggleOverlays,
                             onUpdateLayer = viewModel::updateLayer,
+                            onRetryLayer = viewModel::retryLayer,
                             onShareImage = viewModel::shareCurrentImage,
                             onShareJson = viewModel::shareCurrentJson,
                             onRunDemoPage = {

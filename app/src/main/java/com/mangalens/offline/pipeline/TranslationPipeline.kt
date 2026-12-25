@@ -1,10 +1,12 @@
 package com.mangalens.offline.pipeline
 
 import android.graphics.Bitmap
+import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.layout.PerBlockLangId
 import com.mangalens.offline.core.layout.VerticalColumnGrouper
 import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.GlossaryEntry
+import com.mangalens.offline.core.model.LayerStatus
 import com.mangalens.offline.core.model.PipelineStage
 import com.mangalens.offline.core.model.ProjectLayerJson
 import com.mangalens.offline.core.model.TargetLanguage
@@ -30,10 +32,10 @@ data class PipelineResult(
  * Orchestrates the complete 6-stage Zero-Error Offline Translation Pipeline:
  * Stage 1: Pre-Processing, Denoise, Orientation Hint & pHash Cache Lookup
  * Stage 2: Dual-Track Detection & Layout (Bubbles + Vertical CJK Columns + Emoji Isolation)
- * Stage 3: Offline OCR & Vertical Column Merging (with ONNX sequential load slot)
+ * Stage 3: Offline OCR & Vertical Column Merging (marks failed/empty regions cleanly—no placeholders!)
  * Stage 4: Offline Translation + Emoji Token Protection + Fixed Glossary Lock
  * Stage 5: Style Extraction (Median RGB, Stroke, Shadow) & Dilated-Mask Inpainting
- * Stage 6: Adaptive RTL/LTR Typesetting & 4-Layer Compositing
+ * Stage 6: Adaptive RTL/LTR Typesetting & 4-Layer Compositing (with pre-display quality gates)
  */
 class TranslationPipeline(
     private val projectRepository: ProjectRepository,
@@ -67,10 +69,14 @@ class TranslationPipeline(
         val pre = ImageProcessor.run(rawBuffer, enableDenoise = settings.enableDenoise)
         trackPeak()
 
-        // Check persistent pHash local cache for instant panel restoration
+        // Check persistent pHash local cache for instant panel restoration (ignore legacy placeholder entries)
         if (settings.enablePHashCache && !forceBypassCache) {
             val cached = projectRepository.findCachedByPHash(pre.pHashHex, maxHamming = 4)
-            if (cached != null && cached.targetLanguage == settings.targetLanguage && cached.layers.isNotEmpty()) {
+            if (cached != null &&
+                cached.targetLanguage == settings.targetLanguage &&
+                cached.layers.isNotEmpty() &&
+                !BubbleFilterAndMerger.containsLegacyPlaceholder(cached.layers)
+            ) {
                 val baseBuf = pre.buffer.cloneBuffer()
                 StyleAndInpainter.inpaintAll(baseBuf, cached.layers)
                 val inpaintedBmp = baseBuf.toBitmap()
@@ -98,7 +104,7 @@ class TranslationPipeline(
             }
         }
 
-        // Stage 2: Dual-Track Detection & Layout
+        // Stage 2: Dual-Track Detection & Layout (includes geometry filter + sub-box merge)
         onProgress(PipelineStage.DETECTION, 0.28f)
         currentCoroutineContext().ensureActive()
         memoryManager.releasePressureIfNeeded { modelManager.releaseActiveSession() }
@@ -110,32 +116,54 @@ class TranslationPipeline(
         trackPeak()
 
         // Stage 3: Offline OCR & Column Merge + Emoji Isolation
+        // Never fabricate placeholder text if OCR fails or yields an empty result.
         onProgress(PipelineStage.OCR, 0.45f)
         currentCoroutineContext().ensureActive()
-        // Sequentially acquire ONNX OCR session if installed (automatically unloads previous slot)
         val ocrInstalled = modelManager.statuses.value.any { it.slot == ModelSlot.OCR && it.installed }
         if (ocrInstalled) {
             modelManager.acquireSession(ModelSlot.OCR)
         }
         val ocrLayers = detectedLayers.map { layer ->
-            val merged = if (layer.originalText.isNotBlank()) {
-                layer.originalText
+            val rawMerged = if (layer.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(layer.originalText)) {
+                layer.originalText.trim()
             } else {
-                val colText = VerticalColumnGrouper.mergeColumnsToSentence(layer.columns, layer.detectedSourceLang)
-                colText.ifBlank { "[نص مكتشف - اضغط للتعديل]" }
+                VerticalColumnGrouper.mergeColumnsToSentence(layer.columns, layer.detectedSourceLang)
+                    .trim()
             }
-            val blockLang = PerBlockLangId.detect(merged)
-            val protected = EmojiTokenProtector.protect(
-                text = merged,
-                bubbleRect = layer.bubbleRect,
-                idPrefix = "${layer.id}_emo"
-            )
-            layer.copy(
-                originalText = merged,
-                protectedText = protected.textWithTokens,
-                emojis = protected.emojiLayers,
-                detectedSourceLang = blockLang
-            )
+
+            if (rawMerged.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(rawMerged)) {
+                val reason = if (!ocrInstalled) {
+                    if (settings.uiArabic) "لم يتم استخراج نص — تأكد من تحميل نموذج MangaOCR"
+                    else "No text extracted — download MangaOCR model"
+                } else {
+                    if (settings.uiArabic) "لم يتمكن OCR من قراءة النص داخل هذا الصندوق"
+                    else "OCR could not recognize text inside this region"
+                }
+                layer.copy(
+                    originalText = "",
+                    protectedText = "",
+                    translatedText = "",
+                    finalText = "",
+                    hidden = true,
+                    status = LayerStatus.FAILED_OCR,
+                    errorReason = reason
+                )
+            } else {
+                val blockLang = PerBlockLangId.detect(rawMerged)
+                val protected = EmojiTokenProtector.protect(
+                    text = rawMerged,
+                    bubbleRect = layer.bubbleRect,
+                    idPrefix = "${layer.id}_emo"
+                )
+                layer.copy(
+                    originalText = rawMerged,
+                    protectedText = protected.textWithTokens,
+                    emojis = protected.emojiLayers,
+                    detectedSourceLang = blockLang,
+                    status = LayerStatus.OK,
+                    errorReason = null
+                )
+            }
         }
         if (ocrInstalled) modelManager.releaseActiveSession()
         trackPeak()
@@ -144,32 +172,68 @@ class TranslationPipeline(
         onProgress(PipelineStage.TRANSLATION, 0.62f)
         currentCoroutineContext().ensureActive()
         val translatedLayers = ocrLayers.map { layer ->
-            val tx = OfflineTranslator.translate(
-                sourceText = layer.originalText,
-                sourceLang = layer.detectedSourceLang,
-                targetLang = settings.targetLanguage,
-                glossary = glossary,
-                enableArabicDiacritics = settings.enableArabicDiacritics
-            )
-            layer.copy(
-                protectedText = tx.protectedText,
-                translatedText = tx.finalText,
-                finalText = tx.finalText,
-                targetLanguage = settings.targetLanguage
-            )
+            if (layer.isFailed || layer.originalText.isBlank()) {
+                layer
+            } else {
+                runCatching {
+                    OfflineTranslator.translate(
+                        sourceText = layer.originalText,
+                        sourceLang = layer.detectedSourceLang,
+                        targetLang = settings.targetLanguage,
+                        glossary = glossary,
+                        enableArabicDiacritics = settings.enableArabicDiacritics
+                    )
+                }.fold(
+                    onSuccess = { tx ->
+                        val cleaned = tx.finalText.trim()
+                        if (cleaned.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(cleaned)) {
+                            layer.copy(
+                                translatedText = "",
+                                finalText = "",
+                                hidden = true,
+                                status = LayerStatus.FAILED_TRANSLATION,
+                                errorReason = if (settings.uiArabic) "الترجمة فارغة" else "Empty translation"
+                            )
+                        } else {
+                            layer.copy(
+                                protectedText = tx.protectedText,
+                                translatedText = cleaned,
+                                finalText = cleaned,
+                                targetLanguage = settings.targetLanguage,
+                                status = LayerStatus.OK,
+                                errorReason = null
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        layer.copy(
+                            translatedText = "",
+                            finalText = "",
+                            hidden = true,
+                            status = LayerStatus.FAILED_TRANSLATION,
+                            errorReason = err.localizedMessage ?: "Translation failed"
+                        )
+                    }
+                )
+            }
         }
         trackPeak()
 
         // Stage 5: Style Extraction & Clean Dilated-Mask Inpainting
+        // Only valid, displayable layers are inpainted so artwork is never erased under failed boxes.
         onProgress(PipelineStage.INPAINTING, 0.80f)
         currentCoroutineContext().ensureActive()
         val styledLayers = translatedLayers.map { layer ->
-            val style = StyleAndInpainter.extractStyle(
-                buf = pre.buffer,
-                layer = layer,
-                enableAutoStroke = settings.enableAutoStrokeContrast
-            )
-            layer.copy(style = style, emotionTone = style.emotionTone)
+            if (layer.isFailed) {
+                layer
+            } else {
+                val style = StyleAndInpainter.extractStyle(
+                    buf = pre.buffer,
+                    layer = layer,
+                    enableAutoStroke = settings.enableAutoStrokeContrast
+                )
+                layer.copy(style = style, emotionTone = style.emotionTone)
+            }
         }
         val inpaintBuffer = pre.buffer.cloneBuffer()
         StyleAndInpainter.inpaintAll(inpaintBuffer, styledLayers)
@@ -209,6 +273,91 @@ class TranslationPipeline(
             inpaintedBitmap = inpaintedBmp,
             renderedBitmap = renderedBmp
         )
+    }
+
+    /**
+     * Retries OCR column merge, translation, and style extraction for a single failed layer.
+     */
+    suspend fun retryLayer(
+        originalBitmap: Bitmap,
+        layer: BubbleLayer,
+        settings: AppSettings,
+        glossary: List<GlossaryEntry>
+    ): BubbleLayer = withContext(Dispatchers.Default) {
+        val rawMerged = if (layer.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(layer.originalText)) {
+            layer.originalText.trim()
+        } else {
+            VerticalColumnGrouper.mergeColumnsToSentence(layer.columns, layer.detectedSourceLang).trim()
+        }
+
+        if (rawMerged.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(rawMerged)) {
+            val ocrInstalled = modelManager.statuses.value.any { it.slot == ModelSlot.OCR && it.installed }
+            return@withContext layer.copy(
+                originalText = "",
+                translatedText = "",
+                finalText = "",
+                hidden = true,
+                status = LayerStatus.FAILED_OCR,
+                errorReason = if (!ocrInstalled) {
+                    if (settings.uiArabic) "نموذج MangaOCR غير مثبّت — نزّله من قسم النماذج أو اكتب النص يدوياً"
+                    else "MangaOCR model not installed — download it in Models or enter text manually"
+                } else {
+                    if (settings.uiArabic) "لا يوجد نص مستخرج لهذا الصندوق — يمكنك التعديل يدوياً"
+                    else "No text extracted for this region — you can enter text manually"
+                }
+            )
+        }
+
+        val blockLang = PerBlockLangId.detect(rawMerged)
+        val protected = EmojiTokenProtector.protect(
+            text = rawMerged,
+            bubbleRect = layer.bubbleRect,
+            idPrefix = "${layer.id}_emo"
+        )
+        val tx = runCatching {
+            OfflineTranslator.translate(
+                sourceText = rawMerged,
+                sourceLang = blockLang,
+                targetLang = settings.targetLanguage,
+                glossary = glossary,
+                enableArabicDiacritics = settings.enableArabicDiacritics
+            )
+        }.getOrNull()
+
+        val cleaned = tx?.finalText?.trim().orEmpty()
+        if (cleaned.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(cleaned)) {
+            return@withContext layer.copy(
+                originalText = rawMerged,
+                protectedText = protected.textWithTokens,
+                emojis = protected.emojiLayers,
+                detectedSourceLang = blockLang,
+                translatedText = "",
+                finalText = "",
+                hidden = true,
+                status = LayerStatus.FAILED_TRANSLATION,
+                errorReason = if (settings.uiArabic) "فشلت إعادة الترجمة" else "Retry translation failed"
+            )
+        }
+
+        val preBuf = PixelBuffer.fromBitmap(originalBitmap)
+        val refreshed = layer.copy(
+            originalText = rawMerged,
+            protectedText = tx?.protectedText ?: protected.textWithTokens,
+            emojis = protected.emojiLayers,
+            detectedSourceLang = blockLang,
+            translatedText = cleaned,
+            finalText = cleaned,
+            targetLanguage = settings.targetLanguage,
+            hidden = false,
+            status = LayerStatus.OK,
+            errorReason = null
+        )
+        val style = StyleAndInpainter.extractStyle(
+            buf = preBuf,
+            layer = refreshed,
+            enableAutoStroke = settings.enableAutoStrokeContrast
+        )
+        refreshed.copy(style = style, emotionTone = style.emotionTone)
     }
 
     /**

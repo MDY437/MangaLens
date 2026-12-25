@@ -75,42 +75,49 @@ enum class ModelSlot(
         )
     ),
     OCR(
-        fileName = "encoder_model_fp16.onnx",
-        titleAr = "محرك OCR للكانجي والهانغول (MangaOCR FP16)",
-        titleEn = "MangaOCR (FP16)",
-        descAr = "حزمة المشفّر + المفكّك بدقة FP16 لتعرف فائق الدقة على النصوص اليابانية العمودية.",
-        descEn = "FP16 encoder + decoder pair for accurate vertical Japanese manga text recognition.",
-        formatTag = "ONNX FP16",
-        estSizeMb = "220 MB",
-        sourcePageUrl = "https://huggingface.co/onnx-community/manga-ocr-base-ONNX",
+        fileName = "encoder_model.onnx",
+        titleAr = "محرك OCR للكانجي واليابانية (MangaOCR INT8)",
+        titleEn = "MangaOCR (INT8 Mobile)",
+        descAr = "حزمة المشفّر + المفكّك + المفردات بدقة INT8 المتوافقة مع ONNX Runtime على أندرويد (تعمل بسلاسة دون خطأ Cast/FP16).",
+        descEn = "Android ORT-compatible INT8 encoder + decoder + vocab bundle for vertical Japanese manga OCR (fixes FP16 Cast Type Error).",
+        formatTag = "ONNX INT8",
+        estSizeMb = "128 MB",
+        sourcePageUrl = "https://huggingface.co/misterantibully/manabu-manga-ocr-int8",
         artifacts = listOf(
             ModelArtifact(
-                fileName = "encoder_model_fp16.onnx",
-                downloadUrl = "https://huggingface.co/onnx-community/manga-ocr-base-ONNX/resolve/main/onnx/encoder_model_fp16.onnx",
-                expectedSizeBytes = 171_851_891L,
-                expectedSha256 = "1a6a57bc3608195c4577b13ac3aadab810dce42fa22c5a3acf0570bffc013b60",
+                fileName = "encoder_model.onnx",
+                downloadUrl = "https://huggingface.co/misterantibully/manabu-manga-ocr-int8/resolve/main/encoder_model.onnx",
+                expectedSizeBytes = 88_814_145L,
+                expectedSha256 = "7d8cac082d740bc85e904409caab2a7423b428b67c81fdb6ebbe1b7bec2ee777",
                 isPrimaryOnnx = true
             ),
             ModelArtifact(
-                fileName = "decoder_model_fp16.onnx",
-                downloadUrl = "https://huggingface.co/onnx-community/manga-ocr-base-ONNX/resolve/main/onnx/decoder_model_fp16.onnx",
-                expectedSizeBytes = 58_815_651L,
-                expectedSha256 = "6e651ed621d29ac18e2c40c503d4e7d4a1782735bea39eb53e16b3e4bac70f49",
+                fileName = "decoder_model.onnx",
+                downloadUrl = "https://huggingface.co/misterantibully/manabu-manga-ocr-int8/resolve/main/decoder_model.onnx",
+                expectedSizeBytes = 44_989_760L,
+                expectedSha256 = "b17ea64e6575c7c9ebe3dc14e50cd3014adce627375c662c1ea1c6a1ee95f52e",
                 isPrimaryOnnx = true
+            ),
+            ModelArtifact(
+                fileName = "vocab.txt",
+                downloadUrl = "https://huggingface.co/misterantibully/manabu-manga-ocr-int8/resolve/main/vocab.txt",
+                expectedSizeBytes = 24_072L,
+                expectedSha256 = "344fbb6b8bf18c57839e924e2c9365434697e0227fac00b88bb4899b78aa594d",
+                isPrimaryOnnx = false
             )
         ),
         optimization = ModelOptimizationConfig(
-            precision = "FP16",
+            precision = "INT8",
             intraOpThreads = 2,
             interOpThreads = 1,
-            optLevel = "EXTENDED_OPT",
+            optLevel = "BASIC_OPT",
             executionMode = "SEQUENTIAL",
             memoryPatternOptimization = true,
             cpuArenaAllocator = false,
             setDenormalAsZero = true,
             inputResolutionPx = 224,
-            notesAr = "2 خيوط • EXTENDED_OPT • بدون CPU Arena لتوفير الرام في حلقات الفك",
-            notesEn = "2 threads • EXTENDED_OPT • Arena OFF to minimize decoder loop RAM"
+            notesAr = "2 خيوط • BASIC_OPT • بدون CPU Arena لتوافق كامل مع أندرويد وتوفير الرام",
+            notesEn = "2 threads • BASIC_OPT • Arena OFF for full Android ORT compatibility & low RAM"
         )
     ),
     TRANSLATOR(
@@ -448,20 +455,24 @@ class OnnxModelManager(private val context: Context) {
                     }
                 }
 
-                // Smoke-verify primary ONNX graph(s) with tuned SessionOptions
+                // Smoke-verify primary ONNX graph(s) with tuned SessionOptions (falls back to BASIC_OPT if needed)
                 // (External .bin files must already be in place before createSession runs.)
                 val ortEnv = getOrCreateEnv()
                 slot.artifacts.filter { it.isPrimaryOnnx }.forEach { art ->
                     currentCoroutineContext().ensureActive()
                     val installedFile = File(dir, art.fileName)
-                    buildSessionOptions(slot).use { opts ->
-                        ortEnv.createSession(installedFile.absolutePath, opts).use { /* smoke verify */ }
-                    }
+                    createSessionSafely(ortEnv, installedFile, slot).use { /* smoke verify */ }
                 }
 
-                // Remove any legacy single-file copy if superseded
+                // Remove any legacy single-file copy or obsolete artifacts (e.g., old broken *_fp16.onnx files)
                 val legacy = File(modelsDir, slot.fileName)
                 if (legacy.exists() && legacy.parentFile == modelsDir) legacy.delete()
+                val validNames = slot.artifacts.map { it.fileName }.toSet() + ".verified_sha256"
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name !in validNames) {
+                        runCatching { f.delete() }
+                    }
+                }
 
                 // Record verified SHA-256 marker
                 verifiedMarkerFile(slot).writeText(primarySha256.orEmpty())
@@ -610,11 +621,9 @@ class OnnxModelManager(private val context: Context) {
 
                 val sha256 = ModelDownloadValidator.computeFileSha256(temp)
 
-                // Smoke verify with tuned SessionOptions
+                // Smoke verify with tuned SessionOptions (falls back to BASIC_OPT if needed)
                 val ortEnv = getOrCreateEnv()
-                buildSessionOptions(slot).use { opts ->
-                    ortEnv.createSession(temp.absolutePath, opts).use { /* smoke verify */ }
-                }
+                createSessionSafely(ortEnv, temp, slot).use { /* smoke verify */ }
 
                 if (target.exists()) target.delete()
                 if (!temp.renameTo(target)) {
@@ -642,8 +651,12 @@ class OnnxModelManager(private val context: Context) {
      * Builds tuned [OrtSession.SessionOptions] using [ModelSlot.optimization] for optimal
      * accuracy/speed/memory balance on Android ARM64/x86_64 CPUs.
      */
-    private fun buildSessionOptions(slot: ModelSlot): OrtSession.SessionOptions {
+    private fun buildSessionOptions(
+        slot: ModelSlot,
+        overrideOptLevel: String? = null
+    ): OrtSession.SessionOptions {
         val opt = slot.optimization
+        val optLevelStr = overrideOptLevel ?: opt.optLevel
         val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         return OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(opt.intraOpThreads.coerceIn(1, cpuCores))
@@ -656,7 +669,7 @@ class OnnxModelManager(private val context: Context) {
                 }
             )
             setOptimizationLevel(
-                when (opt.optLevel) {
+                when (optLevelStr) {
                     "EXTENDED_OPT" -> OrtSession.SessionOptions.OptLevel.EXTENDED_OPT
                     "BASIC_OPT" -> OrtSession.SessionOptions.OptLevel.BASIC_OPT
                     else -> OrtSession.SessionOptions.OptLevel.ALL_OPT
@@ -666,6 +679,26 @@ class OnnxModelManager(private val context: Context) {
             setCPUArenaAllocator(opt.cpuArenaAllocator)
             if (opt.setDenormalAsZero) {
                 runCatching { addConfigEntry("session.set_denormal_as_zero", "1") }
+            }
+        }
+    }
+
+    private fun createSessionSafely(
+        ortEnv: OrtEnvironment,
+        file: File,
+        slot: ModelSlot
+    ): OrtSession {
+        return try {
+            buildSessionOptions(slot).use { opts ->
+                ortEnv.createSession(file.absolutePath, opts)
+            }
+        } catch (primaryError: Throwable) {
+            if (slot.optimization.optLevel != "BASIC_OPT") {
+                buildSessionOptions(slot, overrideOptLevel = "BASIC_OPT").use { fallbackOpts ->
+                    ortEnv.createSession(file.absolutePath, fallbackOpts)
+                }
+            } else {
+                throw primaryError
             }
         }
     }
@@ -682,9 +715,7 @@ class OnnxModelManager(private val context: Context) {
             releaseActiveSessionLocked()
             runCatching {
                 val ortEnv = getOrCreateEnv()
-                val session = buildSessionOptions(slot).use { opts ->
-                    ortEnv.createSession(file.absolutePath, opts)
-                }
+                val session = createSessionSafely(ortEnv, file, slot)
                 activeSlot = slot
                 activeSession = session
                 refresh()

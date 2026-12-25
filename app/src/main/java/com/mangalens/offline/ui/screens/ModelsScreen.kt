@@ -189,6 +189,17 @@ fun ModelsScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            Text(
+                                text = if (isAr) {
+                                    "رابط تحميل مباشر HTTPS • تحقق تلقائي SHA-256"
+                                } else {
+                                    "Direct HTTPS link • Auto SHA-256 & ORT verify"
+                                },
+                                fontSize = 10.sp,
+                                color = MangaColors.TextSecondary.copy(alpha = 0.8f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
