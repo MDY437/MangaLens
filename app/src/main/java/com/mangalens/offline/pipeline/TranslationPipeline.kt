@@ -1,9 +1,8 @@
-package com.mangalens.offline.pipeline
+﻿package com.mangalens.offline.pipeline
 
 import android.graphics.Bitmap
 import com.mangalens.offline.core.layout.BubbleFilterAndMerger
 import com.mangalens.offline.core.layout.PerBlockLangId
-import com.mangalens.offline.core.layout.VerticalColumnGrouper
 import com.mangalens.offline.core.model.BubbleLayer
 import com.mangalens.offline.core.model.GlossaryEntry
 import com.mangalens.offline.core.model.LayerStatus
@@ -16,6 +15,7 @@ import com.mangalens.offline.data.AppSettings
 import com.mangalens.offline.data.MemoryBudgetManager
 import com.mangalens.offline.data.ProjectRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -32,7 +32,7 @@ data class PipelineResult(
  * Orchestrates the complete 6-stage Zero-Error Offline Translation Pipeline:
  * Stage 1: Pre-Processing, Denoise, Orientation Hint & pHash Cache Lookup
  * Stage 2: Dual-Track Detection & Layout (Bubbles + Vertical CJK Columns + Emoji Isolation)
- * Stage 3: Offline OCR & Vertical Column Merging (marks failed/empty regions cleanly—no placeholders!)
+ * Stage 3: Offline OCR & Vertical Column Merging (marks failed/empty regions cleanlyâ€”no placeholders!)
  * Stage 4: Offline Translation + Emoji Token Protection + Fixed Glossary Lock
  * Stage 5: Style Extraction (Median RGB, Stroke, Shadow) & Dilated-Mask Inpainting
  * Stage 6: Adaptive RTL/LTR Typesetting & 4-Layer Compositing (with pre-display quality gates)
@@ -120,52 +120,35 @@ class TranslationPipeline(
         onProgress(PipelineStage.OCR, 0.45f)
         currentCoroutineContext().ensureActive()
         val ocrInstalled = modelManager.statuses.value.any { it.slot == ModelSlot.OCR && it.installed }
-        if (ocrInstalled) {
-            modelManager.acquireSession(ModelSlot.OCR)
-        }
-        val ocrLayers = detectedLayers.map { layer ->
-            val rawMerged = if (layer.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(layer.originalText)) {
-                layer.originalText.trim()
-            } else {
-                VerticalColumnGrouper.mergeColumnsToSentence(layer.columns, layer.detectedSourceLang)
-                    .trim()
-            }
-
-            if (rawMerged.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(rawMerged)) {
-                val reason = if (!ocrInstalled) {
-                    if (settings.uiArabic) "لم يتم استخراج نص — تأكد من تحميل نموذج MangaOCR"
-                    else "No text extracted — download MangaOCR model"
+        suspend fun runOcr(env: ai.onnxruntime.OrtEnvironment, encoder: ai.onnxruntime.OrtSession, decoder: ai.onnxruntime.OrtSession, vocab: java.io.File): List<BubbleLayer> =
+            detectedLayers.map { layer ->
+                currentCoroutineContext().ensureActive()
+                val provided = layer.originalText.trim().takeIf { it.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(it) }
+                val text = provided ?: try {
+                    MangaOcr.recognize(sourceBitmap, layer.textBoundsRect, env, encoder, decoder, vocab).trim()
+                } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { "" }
+                if (text.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(text)) {
+                    layer.copy(originalText = "", protectedText = "", translatedText = "", finalText = "", hidden = true,
+                        status = LayerStatus.FAILED_OCR, errorReason = "MangaOCR could not recognize text in this region")
                 } else {
-                    if (settings.uiArabic) "لم يتمكن OCR من قراءة النص داخل هذا الصندوق"
-                    else "OCR could not recognize text inside this region"
+                    val protected = EmojiTokenProtector.protect(text, layer.bubbleRect, "${layer.id}_emo")
+                    layer.copy(originalText = text, protectedText = protected.textWithTokens, emojis = protected.emojiLayers,
+                        detectedSourceLang = PerBlockLangId.detect(text), status = LayerStatus.OK, errorReason = null)
                 }
-                layer.copy(
-                    originalText = "",
-                    protectedText = "",
-                    translatedText = "",
-                    finalText = "",
-                    hidden = true,
-                    status = LayerStatus.FAILED_OCR,
-                    errorReason = reason
-                )
-            } else {
-                val blockLang = PerBlockLangId.detect(rawMerged)
-                val protected = EmojiTokenProtector.protect(
-                    text = rawMerged,
-                    bubbleRect = layer.bubbleRect,
-                    idPrefix = "${layer.id}_emo"
-                )
-                layer.copy(
-                    originalText = rawMerged,
-                    protectedText = protected.textWithTokens,
-                    emojis = protected.emojiLayers,
-                    detectedSourceLang = blockLang,
-                    status = LayerStatus.OK,
-                    errorReason = null
-                )
             }
+        val ocrLayers = if (detectedLayers.all { it.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(it.originalText) }) {
+            detectedLayers.map { it.copy(detectedSourceLang = PerBlockLangId.detect(it.originalText)) }
+        } else if (ocrInstalled) {
+            try { modelManager.withOcrModels { env, encoder, decoder, vocab -> runOcr(env, encoder, decoder, vocab) } }
+            catch (ce: CancellationException) { throw ce }
+            catch (_: Throwable) {
+                detectedLayers.map { layer -> if (layer.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(layer.originalText)) layer else layer.copy(originalText = "", hidden = true,
+                    status = LayerStatus.FAILED_OCR, errorReason = "MangaOCR package failed validation or could not load") }
+            }
+        } else {
+            detectedLayers.map { layer -> if (layer.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(layer.originalText)) layer else layer.copy(originalText = "", hidden = true,
+                status = LayerStatus.FAILED_OCR, errorReason = "MangaOCR model is not installed or its package is invalid") }
         }
-        if (ocrInstalled) modelManager.releaseActiveSession()
         trackPeak()
 
         // Stage 4: Offline Translation + Glossary + Emoji Restoration
@@ -192,7 +175,7 @@ class TranslationPipeline(
                                 finalText = "",
                                 hidden = true,
                                 status = LayerStatus.FAILED_TRANSLATION,
-                                errorReason = if (settings.uiArabic) "الترجمة فارغة" else "Empty translation"
+                                errorReason = if (settings.uiArabic) "Ø§Ù„ØªØ±Ø¬Ù…Ø© ÙØ§Ø±ØºØ©" else "Empty translation"
                             )
                         } else {
                             layer.copy(
@@ -284,11 +267,12 @@ class TranslationPipeline(
         settings: AppSettings,
         glossary: List<GlossaryEntry>
     ): BubbleLayer = withContext(Dispatchers.Default) {
-        val rawMerged = if (layer.originalText.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(layer.originalText)) {
-            layer.originalText.trim()
-        } else {
-            VerticalColumnGrouper.mergeColumnsToSentence(layer.columns, layer.detectedSourceLang).trim()
-        }
+        val suppliedText = layer.originalText.trim().takeIf { it.isNotBlank() && !BubbleFilterAndMerger.isLegacyPlaceholder(it) }
+        val rawMerged = suppliedText ?: try {
+            modelManager.withOcrModels { env, encoder, decoder, vocab ->
+                MangaOcr.recognize(originalBitmap, layer.textBoundsRect, env, encoder, decoder, vocab)
+            }.trim()
+        } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { "" }
 
         if (rawMerged.isBlank() || BubbleFilterAndMerger.isLegacyPlaceholder(rawMerged)) {
             val ocrInstalled = modelManager.statuses.value.any { it.slot == ModelSlot.OCR && it.installed }
@@ -299,11 +283,11 @@ class TranslationPipeline(
                 hidden = true,
                 status = LayerStatus.FAILED_OCR,
                 errorReason = if (!ocrInstalled) {
-                    if (settings.uiArabic) "نموذج MangaOCR غير مثبّت — نزّله من قسم النماذج أو اكتب النص يدوياً"
-                    else "MangaOCR model not installed — download it in Models or enter text manually"
+                    if (settings.uiArabic) "Ù†Ù…ÙˆØ°Ø¬ MangaOCR ØºÙŠØ± Ù…Ø«Ø¨Ù‘Øª â€” Ù†Ø²Ù‘Ù„Ù‡ Ù…Ù† Ù‚Ø³Ù… Ø§Ù„Ù†Ù…Ø§Ø°Ø¬ Ø£Ùˆ Ø§ÙƒØªØ¨ Ø§Ù„Ù†Øµ ÙŠØ¯ÙˆÙŠØ§Ù‹"
+                    else "MangaOCR model not installed â€” download it in Models or enter text manually"
                 } else {
-                    if (settings.uiArabic) "لا يوجد نص مستخرج لهذا الصندوق — يمكنك التعديل يدوياً"
-                    else "No text extracted for this region — you can enter text manually"
+                    if (settings.uiArabic) "Ù„Ø§ ÙŠÙˆØ¬Ø¯ Ù†Øµ Ù…Ø³ØªØ®Ø±Ø¬ Ù„Ù‡Ø°Ø§ Ø§Ù„ØµÙ†Ø¯ÙˆÙ‚ â€” ÙŠÙ…ÙƒÙ†Ùƒ Ø§Ù„ØªØ¹Ø¯ÙŠÙ„ ÙŠØ¯ÙˆÙŠØ§Ù‹"
+                    else "No text extracted for this region â€” you can enter text manually"
                 }
             )
         }
@@ -335,7 +319,7 @@ class TranslationPipeline(
                 finalText = "",
                 hidden = true,
                 status = LayerStatus.FAILED_TRANSLATION,
-                errorReason = if (settings.uiArabic) "فشلت إعادة الترجمة" else "Retry translation failed"
+                errorReason = if (settings.uiArabic) "ÙØ´Ù„Øª Ø¥Ø¹Ø§Ø¯Ø© Ø§Ù„ØªØ±Ø¬Ù…Ø©" else "Retry translation failed"
             )
         }
 

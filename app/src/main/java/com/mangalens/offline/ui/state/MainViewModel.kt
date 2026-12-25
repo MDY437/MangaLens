@@ -375,6 +375,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = editor.project ?: return
         val origBmp = editor.originalBitmap ?: return
         val target = current.layers.firstOrNull { it.id == layerId } ?: return
+        val targetAtStart = target
         val isAr = settings.value.uiArabic
 
         viewModelScope.launch {
@@ -384,9 +385,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings.value,
                 glossary = glossary.value
             )
-            val updatedLayers = current.layers.map { if (it.id == layerId) retried else it }
-            val updatedProj = current.copy(layers = updatedLayers)
-            _uiState.update { it.copy(editor = it.editor.copy(project = updatedProj)) }
+            var applied = false
+            _uiState.update { state ->
+                applied = false
+                val liveProject = state.editor.project ?: return@update state
+                val liveTarget = liveProject.layers.firstOrNull { it.id == layerId } ?: return@update state
+                if (liveTarget != targetAtStart) state
+                else {
+                    applied = true
+                    state.copy(editor = state.editor.copy(project = liveProject.copy(
+                        layers = liveProject.layers.map { if (it.id == layerId) retried else it }
+                    )))
+                }
+            }
+            if (!applied) return@launch
             if (retried.isFailed) {
                 postToast(retried.errorReason ?: if (isAr) "فشلت إعادة المحاولة" else "Retry failed")
             } else {

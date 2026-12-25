@@ -15,7 +15,9 @@ enum class SourceLanguage(val code: String, val displayAr: String, val displayEn
     KOREAN("ko", "كورية", "Korean"),
     CHINESE("zh", "صينية", "Chinese"),
     ENGLISH("en", "إنجليزية", "English"),
-    ARABIC("ar", "عربية", "Arabic")
+    ARABIC("ar", "عربية", "Arabic"),
+    SPANISH("es", "إسبانية", "Spanish"),
+    RUSSIAN("ru", "روسية", "Russian")
 }
 
 @Serializable
