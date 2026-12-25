@@ -58,12 +58,6 @@ object OfflineTranslator {
         PhraseRule("俺", "أنا", "I", "أَنَا"),
         PhraseRule("私", "أنا", "I", "أَنَا"),
         PhraseRule("お前", "أنت", "You", "أَنْتَ"),
-        PhraseRule("は", " ", " "),
-        PhraseRule("を", " ", " "),
-        PhraseRule("の", " ", " "),
-        PhraseRule("よ", "", ""),
-        PhraseRule("ね", "", ""),
-        PhraseRule("ぞ", "", ""),
 
         // SFX Japanese
         PhraseRule("ドカン", "دويّ", "BOOM", "دَوِيٌّ"),
@@ -142,7 +136,7 @@ object OfflineTranslator {
         val rawTranslated = if (!neuralOut.isNullOrBlank()) {
             neuralOut
         } else {
-            translateWithBuiltInEngine(masked.maskedText, targetLang, enableArabicDiacritics)
+            translateWithBuiltInEngine(masked.maskedText, sourceLang, targetLang, enableArabicDiacritics)
         }
 
         // Step D: Restore locked glossary entries and normalize prose punctuation
@@ -166,6 +160,7 @@ object OfflineTranslator {
 
     private fun translateWithBuiltInEngine(
         text: String,
+        sourceLang: SourceLanguage,
         targetLang: TargetLanguage,
         enableDiacritics: Boolean
     ): String {
@@ -177,7 +172,7 @@ object OfflineTranslator {
             .replace("。", if (targetLang == TargetLanguage.ARABIC) "." else ".")
             .replace("、", if (targetLang == TargetLanguage.ARABIC) "،" else ",")
 
-        for (rule in phrases) {
+        for (rule in phrases.filter { ruleAppliesToSource(it, sourceLang) }) {
             val isAscii = rule.source.all { it.code < 128 }
             val regex = if (isAscii) {
                 Regex("\\b${Regex.escape(rule.source)}\\b", RegexOption.IGNORE_CASE)
@@ -203,6 +198,32 @@ object OfflineTranslator {
         } else {
             // Preserve unknown text transparently so user sees it and can edit in-place
             collapsed
+        }
+    }
+
+    /**
+     * Filters phrase rules so only rules whose source script matches the detected
+     * source language are applied. Prevents e.g. Japanese phrase rules from mangling
+     * Korean or Chinese text, and keeps word ordering intact.
+     */
+    private fun ruleAppliesToSource(rule: PhraseRule, sourceLang: SourceLanguage): Boolean {
+        if (sourceLang == SourceLanguage.AUTO) return true
+        val s = rule.source
+        val hasHiraganaKatakana = s.any { it.code in 0x3040..0x30FF || it.code in 0xFF65..0xFF9F }
+        val hasHangul = s.any { it.code in 0xAC00..0xD7AF || it.code in 0x1100..0x11FF || it.code in 0x3130..0x318F }
+        val hasHan = s.any { it.code in 0x4E00..0x9FFF || it.code in 0x3400..0x4DBF }
+        val hasLatin = s.any { it in 'A'..'Z' || it in 'a'..'z' }
+        val hasCyrillic = s.any { it.code in 0x0400..0x04FF }
+        val hasArabic = s.any { it.code in 0x0600..0x06FF }
+        return when (sourceLang) {
+            SourceLanguage.JAPANESE -> hasHiraganaKatakana || hasHan
+            SourceLanguage.KOREAN -> hasHangul
+            SourceLanguage.CHINESE -> hasHan && !hasHiraganaKatakana
+            SourceLanguage.ENGLISH -> hasLatin && !hasHiraganaKatakana && !hasHangul && !hasHan
+            SourceLanguage.RUSSIAN -> hasCyrillic
+            SourceLanguage.SPANISH -> hasLatin && !hasCyrillic
+            SourceLanguage.ARABIC -> hasArabic
+            SourceLanguage.AUTO -> true
         }
     }
 

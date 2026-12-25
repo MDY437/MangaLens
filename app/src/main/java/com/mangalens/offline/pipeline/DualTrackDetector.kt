@@ -74,6 +74,9 @@ object DualTrackDetector {
                 polygon = polygon,
                 columns = orderedCols,
                 orientation = orientation,
+                // Preliminary default: enclosed-bubble glyphs carry no text at detection time,
+                // so PerBlockLangId cannot run here. TranslationPipeline Stage 3 refines this
+                // via PerBlockLangId.detect(ocrText) once OCR produces real text.
                 detectedSourceLang = SourceLanguage.JAPANESE,
                 targetLanguage = targetLanguage
             )
@@ -521,6 +524,8 @@ object DualTrackDetector {
 
         val pageBounds = RectF2(0f, 0f, w.toFloat(), h.toFloat())
         return clusters.mapIndexedNotNull { idx, clusterCols ->
+            // Vertical-CJK ordering default (free text has no readable text at detection time);
+            // refined post-OCR by PerBlockLangId in TranslationPipeline Stage 3.
             val orderedCols = VerticalColumnGrouper.orderColumns(
                 clusterCols,
                 TextOrientation.VERTICAL_CJK,
@@ -557,6 +562,8 @@ object DualTrackDetector {
                 polygon = approximateRoundedPolygon(syntheticBubbleRect),
                 columns = orderedCols,
                 orientation = TextOrientation.VERTICAL_CJK,
+                // Preliminary default: free vertical text carries no readable text at detection
+                // time; refined post-OCR by PerBlockLangId in TranslationPipeline Stage 3.
                 detectedSourceLang = SourceLanguage.JAPANESE,
                 targetLanguage = targetLanguage,
                 isFreeText = true

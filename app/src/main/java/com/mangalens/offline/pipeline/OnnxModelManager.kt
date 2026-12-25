@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -276,10 +277,37 @@ class OnnxModelManager(private val context: Context) {
         _statuses.value = scanStatuses()
     }
 
+    /** Update only the in-memory session flags; do not re-hash model packages. */
+    private fun updateLoadedFlags() {
+        _statuses.update { statuses ->
+            statuses.map { status ->
+                status.copy(loadedInRam = activeSlot == status.slot && activeSession != null)
+            }
+        }
+    }
+
     private fun scanStatuses(): List<ModelSlotStatus> {
         return ModelSlot.entries.map { slot ->
             val dir = slotDir(slot)
             val marker = verifiedMarkerFile(slot)
+            if (slot == ModelSlot.OCR) {
+                val validArtifacts = slot.artifacts.all { art ->
+                    val f = File(dir, art.fileName)
+                    f.isFile && f.length() == art.expectedSizeBytes &&
+                        runCatching { ModelDownloadValidator.computeFileSha256(f) == art.expectedSha256 }.getOrDefault(false)
+                }
+                val totalBytes = if (validArtifacts) slot.artifacts.sumOf { File(dir, it.fileName).length() } else 0L
+                val storedSha = if (marker.isFile) runCatching { marker.readText().trim() }.getOrNull() else null
+                return@map ModelSlotStatus(
+                    slot = slot,
+                    installed = validArtifacts,
+                    loadedInRam = false,
+                    fileSizeMb = totalBytes / (1024.0 * 1024.0),
+                    sha256Short = storedSha?.take(12),
+                    integrityVerified = validArtifacts,
+                    filePath = if (validArtifacts) File(dir, slot.fileName).absolutePath else null
+                )
+            }
             val dirHasAll = slot.artifacts.all { art ->
                 val f = File(dir, art.fileName)
                 f.exists() && f.length() > 0L
@@ -718,18 +746,55 @@ class OnnxModelManager(private val context: Context) {
                 val session = createSessionSafely(ortEnv, file, slot)
                 activeSlot = slot
                 activeSession = session
-                refresh()
+                updateLoadedFlags()
                 session
             }.getOrNull()
         }
     }
 
+    /** Runs an OCR operation with both verified package graphs held for the whole operation. */
+    suspend fun <T> withOcrModels(block: suspend (OrtEnvironment, OrtSession, OrtSession, File) -> T): T =
+        withContext(Dispatchers.IO) {
+            mutex.lock()
+            try {
+                val dir = slotDir(ModelSlot.OCR)
+                val encoderFile = File(dir, "encoder_model.onnx")
+                val decoderFile = File(dir, "decoder_model.onnx")
+                val vocabFile = File(dir, "vocab.txt")
+                for (artifact in ModelSlot.OCR.artifacts) {
+                    val file = File(dir, artifact.fileName)
+                    check(file.isFile && file.length() == artifact.expectedSizeBytes) { "OCR artifact missing or wrong size: ${artifact.fileName}" }
+                    check(ModelDownloadValidator.computeFileSha256(file) == artifact.expectedSha256) { "OCR artifact SHA-256 mismatch: ${artifact.fileName}" }
+                }
+                releaseActiveSessionLocked()
+                val ortEnv = getOrCreateEnv()
+                val encoder = createSessionSafely(ortEnv, encoderFile, ModelSlot.OCR)
+                try {
+                    val decoder = createSessionSafely(ortEnv, decoderFile, ModelSlot.OCR)
+                    try {
+                        block(ortEnv, encoder, decoder, vocabFile)
+                    } finally {
+                        decoder.close()
+                    }
+                } finally {
+                    encoder.close()
+                    updateLoadedFlags()
+                }
+            } finally {
+                mutex.unlock()
+            }
+        }
+
+    /**
+     * Releases the currently loaded session. Safe to call from any thread, including
+     * non-suspend callbacks (e.g. [android.app.Application.onTrimMemory]); it acquires the
+     * same [mutex] used by [acquireSession]/[withOcrModels] so it cannot race with them.
+     */
     fun releaseActiveSession() {
-        runCatching {
-            activeSession?.close()
-            activeSession = null
-            activeSlot = null
-            refresh()
+        runBlocking {
+            mutex.withLock {
+                releaseActiveSessionLocked()
+            }
         }
     }
 
@@ -739,7 +804,7 @@ class OnnxModelManager(private val context: Context) {
         }
         activeSession = null
         activeSlot = null
-        refresh()
+        updateLoadedFlags()
     }
 
     fun closeAll() {
